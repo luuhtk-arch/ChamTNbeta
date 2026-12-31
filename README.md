@@ -1,4 +1,4 @@
-# Chấm TN V.1.1.047
+# Chấm TN V.1.1.048
 
 ## Nâng cấp nhận dạng ánh sáng phức tạp và bút chì 2B
 
@@ -482,4 +482,21 @@ Bản này bổ sung một lớp tiền xử lý để phát hiện và chọn v
 
 Lưu ý: ảnh đơn lẻ không thể phân biệt tuyệt đối một vết tẩy và nét 2B tô rất nhẹ nếu chúng có hình thái/cường độ giống nhau. Những trường hợp mơ hồ được giữ ở trạng thái cần rà soát, không tự suy đoán.
 
-Hướng dẫn kiểm thử các tình huống tẩy và tô bút chì 2B: `HUONG-DAN-KIEM-THU-1047.md`.
+Hướng dẫn kiểm thử các tình huống sửa đáp án bằng cách tẩy: `HUONG-DAN-KIEM-THU-1048.md`.
+
+## Điều chỉnh V.1.1.048 – Ưu tiên ô tô đậm hơn, vết tẩy chỉ cảnh báo
+
+- Thay đổi cách xử lý một câu có một ô tô rõ hơn và một ô có dấu chì yếu hơn: ô có điểm tô mạnh hơn được chọn làm đáp án nếu vượt điều kiện nhận dạng hiện hành.
+- Ô yếu hơn khi chênh lệch đủ rõ được tách thành `residueCandidate`, chỉ hiển thị vòng vàng để giáo viên rà soát; không đưa vào chuỗi đáp án, không ghép chữ số/câu trả lời và không tham gia tính điểm.
+- Hai ô có độ tô gần tương đương và đều đủ mạnh vẫn được phân loại `DOUBLE`, không tự chọn một ô.
+- Thu hẹp tiêu chí nhận dạng một dấu chì đơn lẻ là vết tẩy mờ/thưa để tránh loại nhầm các nét 2B tô nhẹ. Trường hợp chỉ còn vết mờ vẫn không tự tạo đáp án.
+- Áp dụng cùng nguyên tắc cho Phần I, Phần II, SBD/mã đề và các cột của Phần III. Ở Phần III, chỉ token được xác nhận mới được ghép thành đáp án; token vết tẩy là cảnh báo riêng.
+- Không thay đổi công thức tính điểm, cấu trúc dữ liệu đáp án, hình học mẫu phiếu, xử lý camera hoặc thống kê Cloudflare.
+
+### Kiểm thử V.1.1.048
+
+- Kiểm thử tổng hợp trường hợp ô tô mới đậm hơn dấu tẩy, hai ô tô tương đương, chỉ còn vết tẩy mờ, nhận dạng cột SBD/mã đề HTK mới và ghép đáp án ngắn.
+- Xác nhận ô được chọn là ô có điểm tô mạnh hơn trong trường hợp chênh lệch đủ rõ; ô yếu hơn được tách khỏi đáp án và giữ trạng thái cảnh báo vàng.
+- Xác nhận hai ô có điểm gần nhau vẫn báo tô nhiều lựa chọn.
+- Chỉ thực hiện kiểm thử hàm phân loại với dữ liệu tổng hợp; chưa có ảnh quét gốc kèm đáp án chuẩn để xác nhận tỷ lệ chính xác trên phiếu thực tế.
+

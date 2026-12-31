@@ -1083,35 +1083,59 @@ function addImageQualityWarnings(warnings, imageQuality) {
   }
 }
 
-// Separate a faint, sparse graphite trace from a fully shaded answer.
-// Conservative morphology avoids treating a broad, evenly distributed 2B fill
-// as an erasure: the trace must have limited coverage, a tiny dark core and be
-// confined to at most two quadrants.
+// A single very faint, sparse pencil trace is not enough to create an answer.
+// Keep this test deliberately narrow: a lightly filled 2B bubble must not be
+// discarded merely because its shading is uneven.
 function isLikelyErasureTrace(mark) {
   if (!mark) return false;
   const score = Number(mark.score) || 0;
   const coverage = Number(mark.coverage) || 0;
   const strongCoverage = Number(mark.strongCoverage) || 0;
   const activeQuadrants = Number(mark.activeQuadrants) || 0;
-  return score >= 0.085 && score < 0.48
-    && coverage >= 0.025 && coverage < 0.24
-    && strongCoverage < 0.07
-    && activeQuadrants <= 2;
+  return score >= 0.055 && score < 0.30
+    && coverage >= 0.02 && coverage < 0.14
+    && strongCoverage < 0.035
+    && activeQuadrants <= 1;
 }
 
-// Rank coherent fills separately from faint residual graphite. This prevents
-// an erased bubble with a higher raw darkness score from outranking a more
-// completely shaded current answer.
+// When two bubbles are present, follow the teacher's correction rule:
+// select the darker/stronger current mark and treat a clearly weaker mark as
+// erasure residue. Comparable strong marks remain a DOUBLE answer. Residue is
+// returned separately so it can be shown in yellow but never enters scoring.
+function isClearlyWeakerResidual(strong, weak) {
+  if (!strong || !weak) return false;
+  const strongScore = Number(strong.score) || 0;
+  const weakScore = Number(weak.score) || 0;
+  if (strongScore < 0.16 || weakScore < 0.075) return false;
+  const gap = strongScore - weakScore;
+  const ratio = weakScore / Math.max(0.001, strongScore);
+  return ratio <= 0.80 && gap >= Math.max(0.04, strongScore * 0.18);
+}
+
 function rankBubbleEvidence(scores) {
   const ranked = scores.map((mark, i) => ({ ...mark, i }))
-    .sort((a, b) => b.score - a.score);
+    .sort((a, b) => (Number(b.score) || 0) - (Number(a.score) || 0));
   const traces = ranked.filter(isLikelyErasureTrace);
-  const confirmedCandidates = ranked.filter(mark => (Number(mark.score) || 0) >= 0.075 && !isLikelyErasureTrace(mark));
-  const first = confirmedCandidates[0] || { score: 0, i: -1, coverage: 0, mean: 0 };
-  const second = confirmedCandidates[1] || { score: 0, i: -1, coverage: 0, mean: 0 };
-  return { first, second, trace: traces[0] || null,
-    traceOnly: traces.length > 0 && confirmedCandidates.length === 0,
-    traceCount: traces.length };
+  const coherent = ranked.filter(mark => (Number(mark.score) || 0) >= 0.075 && !isLikelyErasureTrace(mark));
+  const firstRaw = coherent[0] || null;
+  const weakerResidues = firstRaw
+    ? coherent.slice(1).filter(mark => isClearlyWeakerResidual(firstRaw, mark))
+    : [];
+  const residueMarks = [...traces, ...weakerResidues]
+    .sort((a, b) => (Number(b.score) || 0) - (Number(a.score) || 0));
+  const residueIndexSet = new Set(weakerResidues.map(mark => mark.i));
+  const candidates = coherent.filter(mark => !residueIndexSet.has(mark.i));
+  const empty = { score: 0, i: -1, coverage: 0, mean: 0, strongCoverage: 0, activeQuadrants: 0 };
+  const first = candidates[0] || empty;
+  const second = candidates[1] || empty;
+  const residue = residueMarks[0] || null;
+  return {
+    first, second, trace: residue,
+    traceOnly: residueMarks.length > 0 && candidates.length === 0,
+    traceCount: residueMarks.length,
+    weakerResidueCount: weakerResidues.length,
+    residueIndices: residueMarks.map(mark => mark.i)
+  };
 }
 
 function classifyChoice(scores) {
@@ -1126,9 +1150,15 @@ function classifyChoice(scores) {
     candidate = first.i;
   } else if (first.score >= 0.23 && second.score >= 0.20 && first.score - second.score < 0.13) {
     status = 'DOUBLE';
-  } else if (first.score >= 0.23 && first.score - second.score >= 0.11) {
+  } else if (first.score >= 0.23 && (first.score - second.score >= 0.11 || ranked.trace)) {
     selected = first.i;
     status = ranked.trace ? 'RESIDUE' : 'MARKED';
+  } else if (first.score >= 0.17 && ranked.trace
+      && (first.score - ranked.trace.score) >= 0.05 && first.coverage >= 0.07) {
+    // A moderate 2B fill can still be accepted when it is clearly darker than
+    // the residual trace in the same question; the residual stays warning-only.
+    selected = first.i;
+    status = 'RESIDUE';
   } else if (first.score >= 0.11) {
     status = 'UNCERTAIN';
     candidate = first.i;
@@ -1156,10 +1186,10 @@ function classifyDigitColumn(scores) {
     status = 'UNCERTAIN';
   } else if (first.score >= 0.22 && second.score >= 0.16 && margin < 0.075) {
     status = 'DOUBLE';
-  } else if (first.score >= 0.17 && contrast >= 0.095 && margin >= 0.055) {
+  } else if (first.score >= 0.17 && contrast >= 0.095 && (margin >= 0.055 || ranked.trace)) {
     selected = first.i;
     status = ranked.trace ? 'RESIDUE' : 'MARKED';
-  } else if (first.score >= 0.11 && contrast >= 0.065 && margin >= 0.04 && first.coverage >= 0.07) {
+  } else if (first.score >= 0.11 && contrast >= 0.065 && (margin >= 0.04 || ranked.trace) && first.coverage >= 0.07) {
     selected = first.i;
     status = ranked.trace ? 'RESIDUE' : 'MARKED';
   } else if (candidate != null) {
@@ -1196,10 +1226,10 @@ function classifyHTKNewIdentityColumn(scores) {
   } else if (first.score >= 0.22 && second.score >= 0.19 && margin < 0.085) {
     status = 'DOUBLE';
   } else if (first.score >= 0.17 && contrast >= Math.max(0.095, noise * 2.2)
-      && margin >= 0.055 && first.coverage >= 0.09) {
+      && (margin >= 0.055 || ranked.trace) && first.coverage >= 0.09) {
     selected = first.i;
     status = ranked.trace ? 'RESIDUE' : 'MARKED';
-  } else if (first.score >= 0.11 && contrast >= 0.06 && margin >= 0.04
+  } else if (first.score >= 0.11 && contrast >= 0.06 && (margin >= 0.04 || ranked.trace)
       && first.coverage >= 0.06) {
     selected = first.i;
     status = ranked.trace ? 'RESIDUE' : 'MARKED';
@@ -1810,4 +1840,4 @@ self.onmessage = async (event) => {
 };
 
 // Pure helpers are exposed for deterministic automated tests only.
-self.__OMR_TEST__ = { readShortAnswer, decodeShortAnswerColumns, p3ColumnOverlayMode, p3BubbleOverlayColor, normalizeActiveCounts, classifyDigitColumn, classifyHTKNewIdentityColumn, detectHTKIdentityTicks, readDigitColumns, classifyChoice, getTemplateProfile, findSheetCandidates, buildPairsFromCorners, chooseSheetCandidate, buildAdaptiveThresholdMap, findPreselectionComponents, getCameraGeometryResult, captureQualityForBitmap, measureBubble, summarizeBubbleQuality, fitLocalBackgroundPlane, findSeverelyUnclearZones, addImageQualityWarnings, isLikelyErasureTrace, rankBubbleEvidence };
+self.__OMR_TEST__ = { readShortAnswer, decodeShortAnswerColumns, p3ColumnOverlayMode, p3BubbleOverlayColor, normalizeActiveCounts, classifyDigitColumn, classifyHTKNewIdentityColumn, detectHTKIdentityTicks, readDigitColumns, classifyChoice, getTemplateProfile, findSheetCandidates, buildPairsFromCorners, chooseSheetCandidate, buildAdaptiveThresholdMap, findPreselectionComponents, getCameraGeometryResult, captureQualityForBitmap, measureBubble, summarizeBubbleQuality, fitLocalBackgroundPlane, findSeverelyUnclearZones, addImageQualityWarnings, isLikelyErasureTrace, isClearlyWeakerResidual, rankBubbleEvidence };
