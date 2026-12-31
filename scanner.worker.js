@@ -10,7 +10,7 @@
 const TEMPLATE_PROFILES = {
   'BGD-TVL': {
     key: 'BGD-TVL', label: 'Phiếu BGD-TVL',
-    form: { w: 1863, h: 2705, outW: 1100, outH: 1598 },
+    form: { w: 1863, h: 2705, outW: 1400, outH: 2034 },
     outerMarkers: [
       [61.5, 73, 0], [1235, 73, null], [1796.5, 73, 1],
       [61.5, 832.5, null], [1227, 832.5, null], [1796.5, 832.5, null],
@@ -42,7 +42,7 @@ const TEMPLATE_PROFILES = {
   'BGD-HTK': {
     key: 'BGD-HTK', label: 'Phiếu BGD-HTK',
     // Coordinates measured from the user's 1-page PDF rendered at 2048 x 2924.
-    form: { w: 2048, h: 2924, outW: 1100, outH: 1571 },
+    form: { w: 2048, h: 2924, outW: 1400, outH: 1999 },
     // Ten large black square fiducials: five horizontal pairs around the page.
     outerMarkers: [
       [65.5, 53.5, 0], [1992, 52.5, 1],
@@ -132,10 +132,15 @@ function makeRotatedData(bitmap, angle, maxWidth) {
   const rawW = swap ? bitmap.height : bitmap.width;
   const rawH = swap ? bitmap.width : bitmap.height;
   const scale = Math.min(1, maxWidth / rawW);
+  // Higher-quality resampling is important when retaining fine graphite detail.
+  // The source is never enlarged; this only downsamples oversized camera frames.
+  // (The target analysis width is 1800 px for final scans.)
   const w = Math.max(1, Math.round(rawW * scale));
   const h = Math.max(1, Math.round(rawH * scale));
   const canvas = new OffscreenCanvas(w, h);
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
   ctx.save();
   if (angle === 0) {
     ctx.drawImage(bitmap, 0, 0, w, h);
@@ -731,8 +736,9 @@ function getCameraGuideTargets(w, h, profile = getTemplateProfile()) {
 
 function findLocalAnchorOffsets(warped, profile = getTemplateProfile()) {
   const g = grayscale(warped);
-  const comps = connectedSquareComponents(g, warped.width, warped.height, 105, 7, 23)
-    .filter(c => c.w <= 20 && c.h <= 20);
+  const outputScale = profile.form.outW / 1100;
+  const comps = connectedSquareComponents(g, warped.width, warped.height, 105, Math.max(1, Math.round(7 * outputScale)), Math.max(2, Math.round(23 * outputScale)))
+    .filter(c => c.w <= 20 * outputScale && c.h <= 20 * outputScale);
   const offsets = [];
   const used = new Set();
   const groupCounts = { id: 0, p1: 0, p2: 0, p3: 0 };
@@ -746,7 +752,7 @@ function findLocalAnchorOffsets(warped, profile = getTemplateProfile()) {
       const d = Math.hypot(c.x - ex, c.y - ey);
       if (d < bestD) { bestIndex = i; bestD = d; }
     }
-    if (bestIndex >= 0 && bestD <= 12) {
+    if (bestIndex >= 0 && bestD <= 12 * outputScale) {
       used.add(bestIndex);
       const best = comps[bestIndex];
       offsets.push({ x: ex, y: ey, dx: best.x - ex, dy: best.y - ey, zone });
@@ -777,6 +783,7 @@ function detectHTKIdentityTicks(gray, w, h, profile = getTemplateProfile()) {
   }
   const SX = profile.form.outW / profile.form.w;
   const SY = profile.form.outH / profile.form.h;
+  const outputScale = profile.form.outW / 1100;
   const expectedX = spec.x * SX;
   const halfX = Math.max(8, Math.round(spec.searchHalfWidth * SX));
   const halfY = Math.max(5, Math.round(spec.searchHalfHeight * SY));
@@ -802,11 +809,11 @@ function detectHTKIdentityTicks(gray, w, h, profile = getTemplateProfile()) {
     if (bestRow < 0 || bestScore < minDark) continue;
 
     // Use the full horizontal bar's vertical centroid, not its top edge.
-    const rowCut = Math.max(3, bestScore * 0.42);
+    const rowCut = Math.max(3 * outputScale, bestScore * 0.42);
     let yWeight = 0, ySum = 0;
     for (let y = y0; y <= y1; y++) {
       const score = rowScores[y - y0];
-      if (score >= rowCut && Math.abs(y - bestRow) <= 5) {
+      if (score >= rowCut && Math.abs(y - bestRow) <= 5 * outputScale) {
         const weight = Math.max(1, score - rowCut * 0.35);
         ySum += y * weight; yWeight += weight;
       }
@@ -820,14 +827,14 @@ function detectHTKIdentityTicks(gray, w, h, profile = getTemplateProfile()) {
     let bestColScore = 0, bestCol = -1;
     for (let x = x0; x <= x1; x++) {
       let score = 0;
-      for (let y = Math.max(y0, cy - 3); y <= Math.min(y1, cy + 3); y++) {
+      for (let y = Math.max(y0, cy - Math.round(3 * outputScale)); y <= Math.min(y1, cy + Math.round(3 * outputScale)); y++) {
         if (gray[y * w + x] < threshold) score++;
       }
       colScores[x - x0] = score;
       if (score > bestColScore) { bestColScore = score; bestCol = x; }
     }
-    if (bestCol < 0 || bestColScore < 3) continue;
-    const colCut = Math.max(2, bestColScore * 0.42);
+    if (bestCol < 0 || bestColScore < 3 * outputScale) continue;
+    const colCut = Math.max(2 * outputScale, bestColScore * 0.42);
     // Select the full contiguous horizontal stroke. Restricting around the
     // first maximum biases the center to the left because many bar pixels
     // share the same projection score.
@@ -890,8 +897,8 @@ function detectHTKIdentityTicks(gray, w, h, profile = getTemplateProfile()) {
     // Piecewise interpolation preserves local row-specific drift instead of
     // applying one global shift to all ten digit rows.
     return {
-      dx: clamp(interpolateResidual(baseY, 'x'), -7, 7),
-      dy: clamp(interpolateResidual(baseY, 'y'), -7, 7)
+      dx: clamp(interpolateResidual(baseY, 'x'), -7 * outputScale, 7 * outputScale),
+      dy: clamp(interpolateResidual(baseY, 'y'), -7 * outputScale, 7 * outputScale)
     };
   });
   return {
@@ -900,7 +907,7 @@ function detectHTKIdentityTicks(gray, w, h, profile = getTemplateProfile()) {
   };
 }
 
-function localCorrection(x, y, offsets, zone = '') {
+function localCorrection(x, y, offsets, zone = '', outputScale = 1) {
   if (!offsets.length) return [0, 0];
   const zoneOffsets = zone ? offsets.filter(o => o.zone === zone) : [];
   const pool = zoneOffsets.length ? zoneOffsets : offsets;
@@ -908,10 +915,10 @@ function localCorrection(x, y, offsets, zone = '') {
     .sort((a, b) => a.d2 - b.d2).slice(0, Math.min(4, pool.length));
   let sx = 0, sy = 0, sw = 0;
   for (const item of nearest) {
-    const weight = 1 / (item.d2 + 100);
+    const weight = 1 / (item.d2 + 100 * outputScale * outputScale);
     sx += item.o.dx * weight; sy += item.o.dy * weight; sw += weight;
   }
-  return [clamp(sx / Math.max(sw, 1e-9), -7, 7), clamp(sy / Math.max(sw, 1e-9), -7, 7)];
+  return [clamp(sx / Math.max(sw, 1e-9), -7 * outputScale, 7 * outputScale), clamp(sy / Math.max(sw, 1e-9), -7 * outputScale, 7 * outputScale)];
 }
 
 function ringEdgeScore(gray, w, h, x, y, radius) {
@@ -961,16 +968,18 @@ function fitLocalBackgroundPlane(samples) {
 function measureBubble(gray, w, h, nativeX, nativeY, offsets, zone = '', profile = getTemplateProfile(), extraOffset = null) {
   const SX = profile.form.outW / profile.form.w, SY = profile.form.outH / profile.form.h;
   const baseX = nativeX * SX, baseY = nativeY * SY;
-  const [corrX, corrY] = localCorrection(baseX, baseY, offsets, zone);
+  const outputScale = profile.form.outW / 1100;
+  const [corrX, corrY] = localCorrection(baseX, baseY, offsets, zone, outputScale);
   const px = baseX + corrX + (extraOffset?.dx || 0), py = baseY + corrY + (extraOffset?.dy || 0);
-  const radius = 8.7;
+  const radius = 8.7 * outputScale;
   const baseEdge = ringEdgeScore(gray, w, h, px, py, radius);
   let best = { x: px, y: py, edge: baseEdge };
   // Ring snapping is used only when a real edge peak is distinguishable from
   // noise. On a blurred/faded ring, retain the geometry-derived center rather
   // than chasing the largest random contrast inside the 7x7 search window.
   let peak = { x: px, y: py, edge: baseEdge };
-  for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) {
+  const snapWindow = Math.max(1, Math.round(3 * outputScale));
+  for (let dy = -snapWindow; dy <= snapWindow; dy++) for (let dx = -snapWindow; dx <= snapWindow; dx++) {
     const edge = ringEdgeScore(gray, w, h, px + dx, py + dy, radius);
     if (edge > peak.edge) peak = { x: px + dx, y: py + dy, edge };
   }
@@ -984,7 +993,7 @@ function measureBubble(gray, w, h, nativeX, nativeY, offsets, zone = '', profile
   const bgSamples = [];
   for (let i = 0; i < 32; i++) {
     const a = i * Math.PI / 16;
-    const dx = Math.cos(a) * 11.1, dy = Math.sin(a) * 11.1;
+    const dx = Math.cos(a) * 11.1 * outputScale, dy = Math.sin(a) * 11.1 * outputScale;
     const x = Math.round(best.x + dx), y = Math.round(best.y + dy);
     if (x >= 0 && y >= 0 && x < w && y < h) bgSamples.push({ dx, dy, value: gray[y * w + x] });
   }
@@ -994,8 +1003,9 @@ function measureBubble(gray, w, h, nativeX, nativeY, offsets, zone = '', profile
   const vals = [];
   const quadrants = [0, 0, 0, 0];
   const quadrantTotal = [0, 0, 0, 0];
-  const r = 5.8;
-  for (let dy = -6; dy <= 6; dy++) for (let dx = -6; dx <= 6; dx++) {
+  const r = 5.8 * outputScale;
+  const sampleExtent = Math.ceil(r);
+  for (let dy = -sampleExtent; dy <= sampleExtent; dy++) for (let dx = -sampleExtent; dx <= sampleExtent; dx++) {
     if (dx * dx + dy * dy > r * r) continue;
     const x = Math.round(best.x + dx), y = Math.round(best.y + dy);
     if (x < 0 || y < 0 || x >= w || y >= h) continue;
@@ -1026,7 +1036,7 @@ function measureBubble(gray, w, h, nativeX, nativeY, offsets, zone = '', profile
   return {
     x: best.x, y: best.y, score, mean, coverage, texture, edge: best.edge,
     edgeConfidence, snapGain, background: bg, backgroundNoise: background.noise,
-    backgroundGradient: Math.hypot(background.bx, background.by),
+    backgroundGradient: Math.hypot(background.bx, background.by) * outputScale,
     strongCoverage, highlightFraction, glareFraction, activeQuadrants
   };
 }
@@ -1527,7 +1537,8 @@ async function scanBitmap(bitmap, preferredOrientation = null, requestedCounts =
     : Number.isInteger(preferredOrientation) && [90, 180, 270].includes(Number(preferredOrientation))
       ? [Number(preferredOrientation)]
       : [0, 90, 180, 270];
-  const best = chooseOrientation(bitmap, 1400, angles, profile);
+  // Cap the source-side analysis at 1800 px; smaller originals stay native.
+  const best = chooseOrientation(bitmap, 1800, angles, profile);
   const warnings = [];
   const minimumFiducials = profile.cameraMinFiducials || 5;
   const candidateSet = findSheetCandidates(best.image, profile);
@@ -1687,13 +1698,14 @@ async function scanBitmap(bitmap, preferredOrientation = null, requestedCounts =
   const ctx = canvas.getContext('2d');
   ctx.putImageData(warped, 0, 0);
   const SX = profile.form.outW / profile.form.w, SY = profile.form.outH / profile.form.h;
+  const outputScale = profile.form.outW / 1100;
   const drawBubble = (x, y, color, r = 10) => {
-    ctx.beginPath(); ctx.arc(x * SX, y * SY, r, 0, Math.PI * 2);
-    ctx.strokeStyle = color; ctx.lineWidth = 2.3; ctx.stroke();
+    ctx.beginPath(); ctx.arc(x * SX, y * SY, r * outputScale, 0, Math.PI * 2);
+    ctx.strokeStyle = color; ctx.lineWidth = 2.3 * outputScale; ctx.stroke();
   };
   const drawWrongX = (x, y, r = 7.2) => {
     ctx.save();
-    ctx.strokeStyle = '#8b35c9'; ctx.lineWidth = 3.2; ctx.lineCap = 'round';
+    ctx.strokeStyle = '#8b35c9'; ctx.lineWidth = 3.2 * outputScale; ctx.lineCap = 'round';
     ctx.beginPath(); ctx.moveTo((x - r) * SX, (y - r) * SY); ctx.lineTo((x + r) * SX, (y + r) * SY);
     ctx.moveTo((x + r) * SX, (y - r) * SY); ctx.lineTo((x - r) * SX, (y + r) * SY);
     ctx.stroke(); ctx.restore();
@@ -1711,10 +1723,10 @@ async function scanBitmap(bitmap, preferredOrientation = null, requestedCounts =
   // Light-blue square ticks show where the internal printed anchors were
   // detected and used for block-specific local correction.
   ctx.save();
-  ctx.strokeStyle = '#1687d9'; ctx.lineWidth = 2;
+  ctx.strokeStyle = '#1687d9'; ctx.lineWidth = 2 * outputScale;
   for (const anchor of offsets) {
     const ax = anchor.x + anchor.dx, ay = anchor.y + anchor.dy;
-    ctx.strokeRect(ax - 4.5, ay - 4.5, 9, 9);
+    ctx.strokeRect(ax - 4.5 * outputScale, ay - 4.5 * outputScale, 9 * outputScale, 9 * outputScale);
   }
   ctx.restore();
   if (readSbd) {
@@ -1797,9 +1809,9 @@ async function scanBitmap(bitmap, preferredOrientation = null, requestedCounts =
       });
     }
   }
-  ctx.fillStyle = 'rgba(255,255,255,.9)'; ctx.fillRect(24, 12, 490, 42);
-  ctx.fillStyle = '#122033'; ctx.font = 'bold 20px sans-serif';
-  ctx.fillText(`SBD: ${sbd}   Mã đề: ${examCode}`, 36, 40);
+  ctx.fillStyle = 'rgba(255,255,255,.9)'; ctx.fillRect(24 * outputScale, 12 * outputScale, 490 * outputScale, 42 * outputScale);
+  ctx.fillStyle = '#122033'; ctx.font = `bold ${20 * outputScale}px sans-serif`;
+  ctx.fillText(`SBD: ${sbd}   Mã đề: ${examCode}`, 36 * outputScale, 40 * outputScale);
   const overlayRenderMs = performance.now() - overlayRenderStartedAt;
   const overlayEncodeStartedAt = performance.now();
   const overlayBlob = await canvas.convertToBlob({ type: 'image/png' });

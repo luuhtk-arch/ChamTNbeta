@@ -873,7 +873,7 @@ function ensureKey(code) {
 function initWorker() {
   if (worker) return worker;
   try {
-    worker = new Worker('./scanner.worker.js?v=1.1.049');
+    worker = new Worker('./scanner.worker.js?v=1.1.050');
     worker.onmessage = (event) => {
       const { id, result, error, type, stage } = event.data || {};
       const pending = workerPending.get(id);
@@ -991,13 +991,13 @@ async function addScoreSummaryOverlay(sourceBlob, record) {
       // BGD-HTK has no printed score box. Put an added strip above the sheet,
       // never over the printed signature fields or answer bubbles. If an
       // overlay already has the strip, crop it before drawing the updated one.
-      const baseHeight = 1571;
-      const bannerHeight = 124;
+      const scale = width / 1100;
+      const baseHeight = Math.round(1571 * scale);
+      const bannerHeight = Math.round(124 * scale);
       const alreadyHasBanner = Math.abs(height - (baseHeight + bannerHeight)) <= 2;
       if (!alreadyHasBanner && Math.abs(height - baseHeight) > 36) return sourceBlob;
       canvas.width = width;
       canvas.height = baseHeight + bannerHeight;
-      const scale = width / 1100;
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(bitmap, 0, alreadyHasBanner ? bannerHeight : 0, width, baseHeight, 0, bannerHeight, width, baseHeight);
@@ -2567,7 +2567,7 @@ function layoutCameraGuide() {
   guide.style.left = `${contentLeft + (contentW - guideW) / 2}px`;
   guide.style.top = `${contentTop + (contentH - guideH) / 2}px`;
 
-  $('cameraSubline').textContent = `${FORM_TYPES[formType] || 'Phiếu đang chọn'} · nguồn camera nguyên bản ${video.videoWidth}×${video.videoHeight} · không xoay`;
+  $('cameraSubline').textContent = `${FORM_TYPES[formType] || 'Phiếu đang chọn'} · nguồn ${video.videoWidth}×${video.videoHeight} · nhận dạng tối đa 1800 px`;
   renderSheetCandidateOverlay();
 }
 
@@ -2578,11 +2578,16 @@ async function startCamera() {
   try {
     initWorker();
     const cameraVideo = $('cameraVideo');
-    // Ask only for the rear-facing camera. Do not impose aspect ratio,
-    // resolution, orientation or software rotation on the device stream.
+    // Prefer a higher native capture resolution while keeping every constraint
+    // optional. Devices that cannot provide it may return their best available
+    // mode; never upscale a low-resolution stream in software.
     cameraStream = await navigator.mediaDevices.getUserMedia({
       audio: false,
-      video: { facingMode: { ideal: 'environment' }, frameRate: { ideal: 30, max: 30 } }
+      video: {
+        facingMode: { ideal: 'environment' },
+        width: { ideal: 1920 }, height: { ideal: 1440 },
+        frameRate: { ideal: 30, max: 30 }
+      }
     });
     cameraVideo.srcObject = cameraStream;
     cameraVideo.playsInline = true;
@@ -2597,7 +2602,7 @@ async function startCamera() {
     setScanGroupControlsLocked(true);
     document.body.classList.add('camera-live');
     layoutCameraGuide();
-    $('cameraSubline').textContent = `Đang nhận dạng theo ${FORM_TYPES[getActiveFormType()]} · nguồn camera nguyên bản ${cameraVideo.videoWidth}×${cameraVideo.videoHeight} · không xoay`;
+    $('cameraSubline').textContent = `Đang nhận dạng theo ${FORM_TYPES[getActiveFormType()]} · nguồn ${cameraVideo.videoWidth}×${cameraVideo.videoHeight} · nhận dạng tối đa 1800 px`;
     $('startCameraBtn').disabled = true;
     $('stopCameraBtn').disabled = false;
     $('captureBtn').disabled = true;

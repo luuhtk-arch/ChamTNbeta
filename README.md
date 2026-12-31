@@ -1,4 +1,15 @@
-# Chấm TN V.1.1.049
+# Chấm TN V.1.1.050
+
+
+## V.1.1.050 – Tăng độ phân giải ảnh nhận dạng (cấu hình thử nghiệm)
+
+- Camera ưu tiên độ phân giải nguồn 1920 × 1440 bằng ràng buộc `ideal`; thiết bị/trình duyệt có thể trả về độ phân giải khác. Ứng dụng hiển thị kích thước camera thực tế.
+- Ảnh nguồn được xử lý tối đa 1800 px chiều rộng, không phóng lớn ảnh nguồn trước bước phát hiện; nếu camera trả độ phân giải thấp, phần mềm không thể tạo thêm chi tiết thật. Ảnh sau nắn vẫn được đưa về kích thước chuẩn 1400 px để giữ hệ tọa độ phiếu.
+- Ảnh sau nắn phối cảnh tăng lên 1400 px chiều rộng: BGD-TVL 1400 × 2034; BGD-HTK cũ/mới 1400 × 1999.
+- Bán kính đo ô, vùng nền, cửa sổ dò tâm, ngưỡng thành phần mốc nội bộ, vùng dò vạch HTK và overlay được scale theo tỷ lệ so với cấu hình 1100 px.
+- Preview camera vẫn dùng 720 px để giữ tốc độ dò hình học; nhận dạng cuối cùng mới dùng ảnh tối đa 1800 px.
+- Không thay đổi tọa độ gốc của bất kỳ mẫu phiếu, thuật toán phân loại dấu tẩy hoặc công thức tính điểm.
+- Ảnh sau nắn có khoảng 1,62 lần số pixel, do đó thời gian xử lý, bộ nhớ và dung lượng ảnh lưu có thể tăng. Cần kiểm chứng trên thiết bị thật trước khi dùng đại trà.
 
 ## Nâng cấp nhận dạng ánh sáng phức tạp và bút chì 2B
 
@@ -484,7 +495,7 @@ Lưu ý: ảnh đơn lẻ không thể phân biệt tuyệt đối một vết t
 
 Hướng dẫn kiểm thử các tình huống sửa đáp án bằng cách tẩy: `HUONG-DAN-KIEM-THU-1048.md`.
 
-## Điều chỉnh V.1.1.049 – Ưu tiên ô tô đậm hơn, vết tẩy chỉ cảnh báo
+## Điều chỉnh V.1.1.048 – Ưu tiên ô tô đậm hơn, vết tẩy chỉ cảnh báo
 
 - Thay đổi cách xử lý một câu có một ô tô rõ hơn và một ô có dấu chì yếu hơn: ô có điểm tô mạnh hơn được chọn làm đáp án nếu vượt điều kiện nhận dạng hiện hành.
 - Ô yếu hơn khi chênh lệch đủ rõ được tách thành `residueCandidate`, chỉ hiển thị vòng vàng để giáo viên rà soát; không đưa vào chuỗi đáp án, không ghép chữ số/câu trả lời và không tham gia tính điểm.
@@ -493,7 +504,7 @@ Hướng dẫn kiểm thử các tình huống sửa đáp án bằng cách tẩ
 - Áp dụng cùng nguyên tắc cho Phần I, Phần II, SBD/mã đề và các cột của Phần III. Ở Phần III, chỉ token được xác nhận mới được ghép thành đáp án; token vết tẩy là cảnh báo riêng.
 - Không thay đổi công thức tính điểm, cấu trúc dữ liệu đáp án, hình học mẫu phiếu, xử lý camera hoặc thống kê Cloudflare.
 
-### Kiểm thử V.1.1.049
+### Kiểm thử V.1.1.048
 
 - Kiểm thử tổng hợp trường hợp ô tô mới đậm hơn dấu tẩy, hai ô tô tương đương, chỉ còn vết tẩy mờ, nhận dạng cột SBD/mã đề HTK mới và ghép đáp án ngắn.
 - Xác nhận ô được chọn là ô có điểm tô mạnh hơn trong trường hợp chênh lệch đủ rõ; ô yếu hơn được tách khỏi đáp án và giữ trạng thái cảnh báo vàng.
