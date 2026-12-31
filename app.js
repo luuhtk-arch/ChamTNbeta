@@ -15,7 +15,7 @@ const PRESETS = {
 };
 const STORE_KEY = 'omr_teacher_app_v1';
 const SCAN_SBD_PREF_KEY = 'cham_tn_scan_sbd_required_v1';
-const FORM_TYPES = { 'BGD-HTK': 'Phiếu BGD-HTK (mẫu cũ)', 'BGD-HTK-NEW': 'Phiếu BGD-HTK (mẫu mới)', 'BGD-TVL': 'Phiếu BGD-TVL' };
+const FORM_TYPES = { 'BGD-HTK-NEW': 'Phiếu BGD-HTK (mẫu mới)', 'BGD-HTK': 'Phiếu BGD-HTK (mẫu cũ)', 'BGD-TVL': 'Phiếu BGD-TVL' };
 const isHTKFormType = value => String(value || '').startsWith('BGD-HTK');
 const DB_NAME = 'omr_teacher_images_v1';
 const DB_STORE = 'images';
@@ -572,7 +572,7 @@ function hideWorkflowModal(id) {
 function openCreateSessionModal() {
   $('newSessionName').value = '';
   $('newSessionSubjectSelect').value = PRESETS[config.subject] ? config.subject : 'Môn khác';
-  $('newSessionFormSelect').value = 'BGD-HTK';
+  $('newSessionFormSelect').value = 'BGD-HTK-NEW';
   renderNewSessionFields();
   showWorkflowModal('createSessionModal');
   setTimeout(() => $('newSessionName').focus(), 50);
@@ -835,7 +835,7 @@ function createNewSession() {
   persistActiveSession();
   const subject = $('newSessionSubjectSelect').value;
   const selectedFormType = $('newSessionFormSelect')?.value;
-  const formType = Object.prototype.hasOwnProperty.call(FORM_TYPES, selectedFormType) ? selectedFormType : 'BGD-HTK';
+  const formType = Object.prototype.hasOwnProperty.call(FORM_TYPES, selectedFormType) ? selectedFormType : 'BGD-HTK-NEW';
   const base = PRESETS[subject] ? clone(PRESETS[subject]) : {
     p1: 40, p2: 0, p3: 0, p1Point: 0.25, p2Point: 1, p3Point: 0.25, minutes: 50
   };
@@ -873,7 +873,7 @@ function ensureKey(code) {
 function initWorker() {
   if (worker) return worker;
   try {
-    worker = new Worker('./scanner.worker.js?v=1.1.043');
+    worker = new Worker('./scanner.worker.js?v=1.1.044');
     worker.onmessage = (event) => {
       const { id, result, error, type, stage } = event.data || {};
       const pending = workerPending.get(id);
@@ -2954,8 +2954,27 @@ function currentScopeLabel() {
   else if (group.mode === 'group') groupPart = `${group.field === 'room' ? 'phong' : 'lop'}_${normalizeText(group.value)}`;
   return `${sessionPart}_${groupPart}`;
 }
+function updateClearResultsButton() {
+  const button = $('clearResultsBtn');
+  if (!button) return;
+  const sessionId = getSelectedResultSessionId();
+  const selection = getSelectedResultGroup();
+  const canDeleteGroup = !!sessionId && (selection.mode === 'group' || selection.mode === '__unassigned__');
+  const count = canDeleteGroup ? getScopedRecords().length : 0;
+  button.disabled = !canDeleteGroup || count === 0;
+  button.textContent = selection.mode === '__unassigned__'
+    ? 'Xóa kết quả chưa phân nhóm'
+    : 'Xóa kết quả phòng/lớp này';
+  button.title = !sessionId
+    ? 'Hãy chọn phiên trước.'
+    : selection.mode === '__all__'
+      ? 'Hãy chọn một phòng hoặc lớp cụ thể để tránh xóa toàn bộ phiên.'
+      : count === 0 ? 'Phòng/lớp đang chọn chưa có kết quả.' : `Xóa ${count} kết quả thuộc phạm vi đang chọn.`;
+}
+
 function updateResultsUI() {
   refreshScopeChoices();
+  updateClearResultsButton();
   const scoped = getScopedRecords();
   const search = normalizeText($('resultSearch')?.value || '');
   const filtered = scoped.filter(r => !search
@@ -3536,21 +3555,41 @@ function downloadBlob(blob, filename) {
 }
 
 async function clearResults() {
-  const activeRecords = records.filter(r => r.sessionId === activeSessionId);
-  if (!activeRecords.length) return;
-  if (!confirm(`Xóa ${activeRecords.length} kết quả và ảnh của phiên “${getActiveSession()?.name || ''}”? Các phiên khác được giữ nguyên.`)) return;
-  const ids = activeRecords.map(r => r.id);
-  records = records.filter(r => r.sessionId !== activeSessionId);
+  const sessionId = getSelectedResultSessionId();
+  const selection = getSelectedResultGroup();
+  if (!sessionId) { toast('Vui lòng chọn phiên làm việc trước.'); return; }
+  if (selection.mode !== 'group' && selection.mode !== '__unassigned__') {
+    toast('Hãy chọn một phòng hoặc lớp cụ thể. Không thể xóa toàn bộ phiên tại đây.');
+    return;
+  }
+
+  const scopedRecords = getScopedRecords();
+  if (!scopedRecords.length) { toast('Phòng/lớp đang chọn chưa có kết quả.'); return; }
+  const session = sessions.find(item => item.id === sessionId);
+  const groupLabel = selection.mode === '__unassigned__'
+    ? 'các phiếu chưa phân phòng/lớp'
+    : `${selection.field === 'room' ? 'phòng' : 'lớp'} “${selection.value}”`;
+  if (!confirm(`Xóa ${scopedRecords.length} kết quả và ảnh của ${groupLabel} trong phiên “${session?.name || 'Phiên đã chọn'}”? Các phòng/lớp khác, danh sách học sinh và cấu hình phiên vẫn được giữ nguyên.`)) return;
+
+  const ids = new Set(scopedRecords.map(record => record.id));
+  const deletedIds = [...ids];
+  records = records.filter(record => !ids.has(record.id));
   saveState();
-  try { for (const id of ids) await deleteImage(id); } catch (_) {}
+  const deletions = await Promise.allSettled(deletedIds.map(id => deleteImage(id)));
+  const failedDeletes = deletions.filter(result => result.status === 'rejected').length;
+
+  if (lastScanRecordId && ids.has(lastScanRecordId)) {
+    lastScanRecordId = null;
+    const oldPreview = $('lastScanCard').querySelector('img');
+    if (oldPreview?.dataset.objectUrl) URL.revokeObjectURL(oldPreview.dataset.objectUrl);
+    $('lastScanCard').className = 'last-scan empty-state';
+    $('lastScanCard').innerHTML = '<div class="empty-icon">▧</div><b>Chưa có phiếu</b><span>Ảnh và kết quả sẽ xuất hiện tại đây.</span>';
+    await restoreLastScan();
+  }
+
   updateResultsUI();
-  lastScanRecordId = null;
-  const oldPreview = $('lastScanCard').querySelector('img');
-  if (oldPreview?.dataset.objectUrl) URL.revokeObjectURL(oldPreview.dataset.objectUrl);
-  $('lastScanCard').className = 'last-scan empty-state';
-  $('lastScanCard').innerHTML = '<div class="empty-icon">▧</div><b>Chưa có phiếu</b>';
   renderSessionSelect();
-  toast('Đã xóa kết quả của phiên hiện tại.');
+  toast(`Đã xóa ${deletedIds.length} kết quả của ${groupLabel}${failedDeletes ? ` · ${failedDeletes} ảnh chưa xóa được` : ''}. Các dữ liệu khác được giữ nguyên.`);
 }
 
 async function restoreLastScan() {

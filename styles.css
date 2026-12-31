@@ -2057,3 +2057,6 @@ body.camera-live .scan-session-divider{height:28px!important;}
 
 /* V1.1.043 – allow the scan timing diagnostics to wrap on narrow screens. */
 .quality-item-perf{align-items:flex-start;gap:10px}.quality-item-perf b{max-width:72%;text-align:right;line-height:1.45;white-space:normal;overflow-wrap:anywhere}
+
+/* Disabled scoped-delete action: select one room/class before removing results. */
+.text-button:disabled{opacity:.42;cursor:not-allowed;pointer-events:none}
