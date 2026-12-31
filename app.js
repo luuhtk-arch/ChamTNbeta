@@ -873,7 +873,7 @@ function ensureKey(code) {
 function initWorker() {
   if (worker) return worker;
   try {
-    worker = new Worker('./scanner.worker.js?v=1.1.044');
+    worker = new Worker('./scanner.worker.js?v=1.1.046');
     worker.onmessage = (event) => {
       const { id, result, error, type, stage } = event.data || {};
       const pending = workerPending.get(id);
@@ -2064,7 +2064,10 @@ function hasAnyScoringKeyData(key, exceptionRaw) {
 }
 
 function getScanRefusalMessage(scan, answerKeyMap, exceptionMap, readSbd = true) {
-  if (!scan?.valid) return 'Chưa nhận diện được phiếu đầy đủ 4 góc. Kiểm tra và quét lại!';
+  if (!scan?.valid) {
+    const qualityReason = (scan?.warnings || []).find(message => /Ảnh chưa đủ rõ tại/.test(String(message)));
+    return qualityReason || 'Chưa nhận diện được phiếu đầy đủ 4 góc. Kiểm tra và quét lại!';
+  }
   const answers = scan.answers || {};
   const states = answers.idStates || {};
   const codeReadable = isReadableIdentityDigits(answers.examCode, 4, states.code || []);
@@ -2131,6 +2134,12 @@ async function processPhoto(bitmap, originalBlob, filename, options = {}) {
   let frozenContext = null;
   let frozenId = options.id || recordId();
   let frozenFormType = options.formType || activeFormType || 'BGD-TVL';
+  let usageEventSent = false;
+  const trackScanEvent = (eventType) => {
+    if (usageEventSent) return;
+    usageEventSent = true;
+    try { window.ChamTNStats?.track(eventType, { formType: frozenFormType }); } catch (_) { /* Statistics must never affect grading. */ }
+  };
   $('qualityStatus').innerHTML = '<span class="status-dot"></span><span>Đang căn chỉnh và đọc ô…</span>';
 
   const upsertRecordWithoutRecalculation = (record) => {
@@ -2209,6 +2218,7 @@ async function processPhoto(bitmap, originalBlob, filename, options = {}) {
       const refusal = getScanRefusalMessage(partialScan, scanKeys, sessionForScan?.scoringExceptions || scoringExceptions, readSbd);
       if (refusal) {
         earlyRefusalMessage = refusal;
+        trackScanEvent('scan_rejected');
         if (options.cameraCapture) {
           lastCameraIdentityRejected = true;
           showCameraIdentityError(refusal);
@@ -2222,6 +2232,7 @@ async function processPhoto(bitmap, originalBlob, filename, options = {}) {
       // PNG/JPEG encoding continue in the worker.
       const scoreStartedAt = performance.now();
       earlyRecord = resultFromScan(partialScan, frozenId, filename || 'phieu.jpg', frozenContext);
+      trackScanEvent('scan_success');
       if (options.cameraCapture && options.readSbd === false) earlyRecord.sbd = '';
       // scoreRecord() already applies the session's SBD review rules, so do
       // not repeat that validation here.
@@ -2240,6 +2251,7 @@ async function processPhoto(bitmap, originalBlob, filename, options = {}) {
       scan, scanKeys, sessionForScan?.scoringExceptions || scoringExceptions, readSbd
     );
     if (refusalMessage) {
+      trackScanEvent('scan_rejected');
       if (options.cameraCapture) {
         lastCameraIdentityRejected = true;
         if (!earlyRefusalMessage) showCameraIdentityError(refusalMessage);
@@ -2299,6 +2311,7 @@ async function processPhoto(bitmap, originalBlob, filename, options = {}) {
     return record;
   } catch (err) {
     if (earlyRecord && recognizedScan) return await fallbackCommitAfterImageFailure(err);
+    trackScanEvent('scan_error');
     console.error(err);
     toast('Không xử lý được ảnh: ' + err.message);
     $('qualityStatus').innerHTML = '<span class="status-dot"></span><span>Lỗi xử lý ảnh</span>';

@@ -1,3 +1,43 @@
+# Chấm TN V.1.1.046
+
+## Nâng cấp nhận dạng ánh sáng phức tạp và bút chì 2B
+
+- Ước lượng mặt phẳng độ sáng từ vành ngoài từng ô; chuẩn hóa theo nền cục bộ để giảm ảnh hưởng của bóng đổ và gradient ánh sáng nhiều nguồn.
+- Ngưỡng nhận diện pixel chì thích nghi theo nhiễu nền tại từng ô; giữ nguyên thang điểm đo và trọng số kết hợp 62% độ tối trung bình + 38% tỷ lệ pixel tối.
+- Cải tiến định vị tâm ô: chỉ dịch tâm theo viền khi có đỉnh tương phản đủ tin cậy; khi viền yếu, giữ tâm theo hình học để tránh chạy theo nhiễu.
+- Ghi nhận chất lượng riêng cho SBD/mã đề, Phần I, Phần II và Phần III; cảnh báo viền ô mờ, tương phản thấp và nền có bóng/độ sáng thay đổi mạnh.
+- Dấu tô mức vừa nhưng viền quá yếu không được tự xác nhận; chuyển sang trạng thái cần kiểm tra. Dấu tô 2B rõ vẫn được đọc theo bộ phân loại hiện hành.
+- Khi một vùng đọc có ít nhất 24 ô, từ 85% ô có viền rất yếu và điểm viền trung vị dưới 5,5, ứng dụng từ chối chấm và không lưu phiếu; thông báo yêu cầu chụp lại.
+- Không thay đổi tọa độ, kích thước hay hình học của các mẫu BGD-HTK cũ/mới và BGD-TVL; không thay đổi cấu trúc đáp án hoặc công thức tính điểm. Các thay đổi nhận dạng được xử lý trong Web Worker, không dùng dịch vụ hoặc thư viện ngoài.
+
+## Kiểm tra V.1.1.046
+
+- Kiểm tra cú pháp JavaScript của `app.js`, `scanner.worker.js`, `sw.js` và JSON của manifest.
+- Kiểm thử tổng hợp: nền giấy trắng; nền tối có gradient bóng; dấu tô 2B nhẹ/đậm; viền ô bị nhòe; phân loại ô cần kiểm tra khi độ tin cậy viền thấp.
+- Kiểm tra chi phí xử lý phép đo 544 ô tổng hợp: khoảng 55 ms trên môi trường Node.js của phiên thử nghiệm. Đây là phép thử hàm đo ô, không phải thời gian quét toàn phiếu trên điện thoại.
+- Xác nhận các tọa độ mẫu phiếu và công thức tổng hợp điểm không bị thay đổi trong phần mã ứng dụng.
+- Chưa có ảnh quét gốc kèm đáp án chuẩn nên chưa thể tuyên bố đã hiệu chuẩn cuối cùng trên dữ liệu thực tế; cần thử nghiệm thực địa trước khi triển khai đại trà.
+
+---
+
+# Chấm TN V.1.1.045
+
+## Thống kê lượt sử dụng (tùy chọn)
+
+- Bổ sung `usage-stats-config.js` và `usage-stats.js` để ghi nhận lượt mở app, phiên sử dụng, quét được chấp nhận, quét bị từ chối và lỗi xử lý.
+- Dữ liệu được đẩy lên Cloudflare Workers + D1 khi đã cấu hình endpoint; khi mất mạng, tối đa 500 sự kiện được xếp hàng cục bộ và tự gửi lại khi có kết nối. Mỗi sự kiện có ID riêng để máy chủ loại trùng.
+- Chỉ gửi mã cài đặt/trình duyệt ngẫu nhiên, mã phiên ngẫu nhiên, thời điểm, phiên bản ứng dụng, loại phiếu và loại sự kiện. Không gửi họ tên, SBD, lớp, phòng, môn thi, mã đề, đáp án, điểm, ảnh hoặc thông tin phiên làm việc.
+- Thống kê không tham gia vào quá trình nhận dạng hay chấm. `scanner.worker.js`, công thức điểm, dữ liệu chấm và ảnh lưu cục bộ không thay đổi.
+- Mặc định endpoint để trống; trước khi đưa bản này lên website, làm theo gói `ChamTN_Cloudflare_Stats` và điền URL API vào `usage-stats-config.js`. Khi endpoint còn trống, tracker không gửi và cũng không tạo hàng đợi.
+
+## Không thay đổi thuật toán chấm
+
+- `scanner.worker.js` được giữ nguyên byte-for-byte so với V.1.1.044.
+- Các thay đổi trong `app.js` chỉ gọi tracker ở ba nhánh kết quả của `processPhoto`: chấm được chấp nhận, từ chối chấm, hoặc lỗi xử lý trước khi có kết quả. Mỗi lượt xử lý chỉ gửi tối đa một sự kiện kết quả.
+- Mọi lỗi của tracker được cô lập, không làm gián đoạn camera, quét ảnh, lưu kết quả hoặc tính điểm.
+
+---
+
 # Chấm TN V.1.1.044
 
 ## Bộ lọc Kết quả tuần tự theo Phiên → Phòng/Lớp
