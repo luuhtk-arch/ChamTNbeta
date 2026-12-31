@@ -1,4 +1,17 @@
-# Chấm TN V.1.1.050
+# Chấm TN V.1.1.051
+
+## V.1.1.051 – Giảm cảnh báo vàng do vết chì tồn dư quá nhạy
+
+- Nâng ngưỡng phát hiện dấu chì tồn dư đơn lẻ: yêu cầu điểm dấu chì và tỷ lệ phủ cao hơn; vết bụi chì rất mờ/thưa sau khi tẩy gần hết được xem là nền.
+- Siết điều kiện nhận diện ô thứ hai là vết tẩy: cần lượng graphite đủ nhìn thấy, tỷ lệ phủ tối thiểu và chênh lệch rõ hơn so với ô được chọn.
+- Giữ nguyên ưu tiên ô có bằng chứng tô mạnh hơn; hai ô có dấu tô gần tương đương vẫn được xử lý là tô nhiều lựa chọn/không chắc chắn, không tự suy đoán.
+- Giữ nguyên độ phân giải V.1.1.050 (1800 px ảnh định hướng, 1400 px sau nắn), phép đo bút chì 2B và thuật toán tính điểm.
+- Vết vàng tiếp tục chỉ là cảnh báo hiển thị, không tham gia ghép đáp án hoặc tính điểm.
+
+**Lưu ý kiểm chứng:** ngưỡng được điều chỉnh theo hướng giảm cảnh báo giả; cần kiểm tra trên cùng bộ phiếu thực tế để xác nhận không bỏ sót vết tẩy còn rõ và không làm mất đáp án 2B tô nhẹ.
+
+---
+
 
 
 ## V.1.1.050 – Tăng độ phân giải ảnh nhận dạng (cấu hình thử nghiệm)

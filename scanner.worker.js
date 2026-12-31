@@ -1103,25 +1103,29 @@ function isLikelyErasureTrace(mark) {
   const coverage = Number(mark.coverage) || 0;
   const strongCoverage = Number(mark.strongCoverage) || 0;
   const activeQuadrants = Number(mark.activeQuadrants) || 0;
-  return score >= 0.13 && score < 0.30
-    && coverage >= 0.06 && coverage < 0.14
+  // Raised from the previous build: faint dust and tiny fragments left after
+  // careful erasing are treated as paper noise. A yellow trace now requires
+  // both a visibly measurable graphite amount and a sparse, non-fill shape.
+  return score >= 0.18 && score < 0.34
+    && coverage >= 0.085 && coverage < 0.17
     && strongCoverage < 0.025
     && activeQuadrants <= 1;
 }
 
-// When two bubbles are present, select the darker/stronger current mark. A
-// weaker bubble is yellow only when it still contains a meaningful amount of
-// graphite. Near-erased traces (low score/coverage) are ignored. Comparable
-// strong marks remain a DOUBLE answer. Yellow residue never enters scoring.
+// When two bubbles are present, select the darker/stronger current mark. The
+// secondary mark is yellow only when it is itself visible and substantially
+// weaker. This avoids yellow warnings from faint eraser dust, paper texture,
+// and small illumination variations. Comparable marks remain DOUBLE.
+// Yellow residue never enters answer construction or scoring.
 function isClearlyWeakerResidual(strong, weak) {
   if (!strong || !weak) return false;
   const strongScore = Number(strong.score) || 0;
   const weakScore = Number(weak.score) || 0;
   const weakCoverage = Number(weak.coverage) || 0;
-  if (strongScore < 0.18 || weakScore < 0.12 || weakCoverage < 0.055) return false;
+  if (strongScore < 0.20 || weakScore < 0.16 || weakCoverage < 0.075) return false;
   const gap = strongScore - weakScore;
   const ratio = weakScore / Math.max(0.001, strongScore);
-  return ratio <= 0.70 && gap >= Math.max(0.065, strongScore * 0.24);
+  return ratio <= 0.68 && gap >= Math.max(0.085, strongScore * 0.25);
 }
 
 function rankBubbleEvidence(scores) {
