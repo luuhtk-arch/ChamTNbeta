@@ -1065,25 +1065,32 @@ function summarizeBubbleQuality(bubbles) {
 }
 
 function findSeverelyUnclearZones(imageQuality) {
-  // Faint printed rings are not sufficient evidence that the photo is blurred.
-  // Global focus is checked before capture; this hard block is reserved only
-  // for near-featureless bubble regions with strong residual noise.
-  return Object.entries(imageQuality || {})
-    .filter(([, q]) => q.samples >= 24 && q.medianEdge < 2.2
-      && q.weakEdgeFraction >= 0.98 && q.medianBackgroundNoise >= 18)
-    .map(([key]) => ({ identity: 'SBD/mã đề', p1: 'Phần I', p2: 'Phần II', p3: 'Phần III' }[key]))
-    .filter(Boolean);
+  // Evaluate SBD and exam-code grids independently so a poor patch in one
+  // region does not hide which identity field needs a retake.
+  const identityEntries = imageQuality?.identitySbd || imageQuality?.identityCode
+    ? [['identitySbd', 'SBD'], ['identityCode', 'mã đề']]
+    : [['identity', 'SBD/mã đề']];
+  const entries = [...identityEntries, ['p1', 'Phần I'], ['p2', 'Phần II'], ['p3', 'Phần III']];
+  return entries
+    .filter(([key]) => {
+      const q = imageQuality?.[key];
+      return q?.samples >= 24 && q.medianEdge < 2.2
+        && q.weakEdgeFraction >= 0.98 && q.medianBackgroundNoise >= 18;
+    })
+    .map(([, label]) => label);
 }
 
 function addImageQualityWarnings(warnings, imageQuality) {
-  for (const [key, label] of [['identity', 'SBD/mã đề'], ['p1', 'Phần I'], ['p2', 'Phần II'], ['p3', 'Phần III']]) {
-    const q = imageQuality[key];
+  const identityEntries = imageQuality?.identitySbd || imageQuality?.identityCode
+    ? [['identitySbd', 'SBD'], ['identityCode', 'mã đề']]
+    : [['identity', 'SBD/mã đề']];
+  const entries = [...identityEntries, ['p1', 'Phần I'], ['p2', 'Phần II'], ['p3', 'Phần III']];
+  for (const [key, label] of entries) {
+    const q = imageQuality?.[key];
     if (!q?.samples) continue;
-    // Low print contrast is advisory, not proof that the camera image is out of focus.
     if (q.medianEdge < 6.5 && q.weakEdgeFraction >= 0.75) {
       addWarning(warnings, `${label}: viền ô in có tương phản thấp; các ô không chắc chắn sẽ được đánh dấu để rà soát.`);
     }
-    // Smooth gradients are normalized locally; warn only when residual noise is high.
     if (q.medianBackgroundNoise > 15 && q.medianBackgroundGradient > 3.5) {
       addWarning(warnings, `${label}: nền có bóng/nhiễu cục bộ mạnh; cần rà soát các ô được đánh dấu vàng.`);
     }
@@ -1188,6 +1195,95 @@ function rankBubbleEvidence(scores) {
   };
 }
 
+// SBD and exam-code columns use a dedicated, more sensitive classifier.
+// Keep its thresholds separate from answer bubbles so reducing yellow residue
+// warnings in Parts I/II/III cannot make identity digits harder to read.
+const IDENTITY_SENSITIVITY = Object.freeze({
+  sbd: Object.freeze({
+    minScore: 0.155, minContrast: 0.048, minMargin: 0.042,
+    minCoverage: 0.055, minStrongCoverage: 0.007, minQuadrants: 2,
+    candidateScore: 0.105, candidateContrast: 0.030, candidateCoverage: 0.035,
+    doubleFirst: 0.205, doubleSecond: 0.155, doubleMargin: 0.060
+  }),
+  code: Object.freeze({
+    minScore: 0.150, minContrast: 0.045, minMargin: 0.038,
+    minCoverage: 0.052, minStrongCoverage: 0.006, minQuadrants: 2,
+    candidateScore: 0.102, candidateContrast: 0.028, candidateCoverage: 0.034,
+    doubleFirst: 0.200, doubleSecond: 0.152, doubleMargin: 0.058
+  })
+});
+
+function isIdentityDiscardableDust(mark) {
+  if (!mark) return false;
+  const score = Number(mark.score) || 0;
+  const coverage = Number(mark.coverage) || 0;
+  const strongCoverage = Number(mark.strongCoverage) || 0;
+  const activeQuadrants = Number(mark.activeQuadrants) || 0;
+  // Identity grids are intentionally more sensitive than answer bubbles.
+  // Only near-background specks are discarded; light but spatially distributed
+  // 2B fills remain candidates for column-relative evaluation.
+  return score < 0.095 && coverage < 0.035
+    && strongCoverage < 0.004 && activeQuadrants <= 1;
+}
+
+function rankIdentityBubbleEvidence(scores) {
+  const ranked = (scores || []).map((mark, i) => ({ ...mark, i }))
+    .sort((a, b) => (Number(b.score) || 0) - (Number(a.score) || 0));
+  const eligible = ranked.filter(mark => !isIdentityDiscardableDust(mark));
+  const empty = { score: 0, i: -1, coverage: 0, mean: 0, strongCoverage: 0, activeQuadrants: 0 };
+  return {
+    first: eligible[0] || empty,
+    second: eligible[1] || empty,
+    ignoredDustCount: ranked.length - eligible.length
+  };
+}
+
+function classifyIdentityDigitColumn(scores, region = 'sbd') {
+  const cfg = IDENTITY_SENSITIVITY[region] || IDENTITY_SENSITIVITY.sbd;
+  const ranked = rankIdentityBubbleEvidence(scores);
+  const first = ranked.first, second = ranked.second;
+  const values = (scores || []).map(s => Number(s?.score) || 0);
+  const baseline = median(values);
+  const noise = median(values.map(v => Math.abs(v - baseline)));
+  const contrast = first.score - baseline;
+  const margin = first.score - second.score;
+  const coverage = Number(first.coverage) || 0;
+  const strongCoverage = Number(first.strongCoverage) || 0;
+  const activeQuadrants = Number(first.activeQuadrants) || 0;
+  const spatialEvidence = activeQuadrants >= cfg.minQuadrants
+    || strongCoverage >= cfg.minStrongCoverage;
+  const double = first.score >= cfg.doubleFirst && second.score >= cfg.doubleSecond
+    && margin < cfg.doubleMargin && isComparableDoublePair(first, second, 0.78);
+  const selectedEvidence = first.score >= cfg.minScore
+    && contrast >= Math.max(cfg.minContrast, noise * 1.55)
+    && margin >= cfg.minMargin
+    && coverage >= cfg.minCoverage
+    && spatialEvidence;
+  const candidateEvidence = first.score >= cfg.candidateScore
+    && contrast >= Math.max(cfg.candidateContrast, noise * 1.35)
+    && coverage >= cfg.candidateCoverage;
+  let selected = null, candidate = null, status = 'EMPTY';
+  if (double) {
+    status = 'DOUBLE';
+  } else if (selectedEvidence && (first.edgeConfidence ?? 1) >= 0.12) {
+    selected = first.i;
+    status = 'MARKED';
+  } else if (candidateEvidence) {
+    candidate = first.i;
+    status = 'UNCERTAIN';
+  }
+  return {
+    selected, candidate, status, top: first.score, second: second.score,
+    margin, baseline, contrast, noise,
+    topMean: first.mean, secondMean: second.mean,
+    topCoverage: first.coverage, secondCoverage: second.coverage,
+    confidence: first.score > 0
+      ? clamp((contrast / Math.max(0.06, first.score)) * (margin / Math.max(0.06, first.score)), 0, 1) : 0,
+    residueCandidate: null, residueOnly: false, identityRegion: region,
+    sensitivity: cfg, ignoredDustCount: ranked.ignoredDustCount
+  };
+}
+
 function classifyChoice(scores) {
   const ranked = rankBubbleEvidence(scores);
   const first = ranked.first, second = ranked.second;
@@ -1261,42 +1357,59 @@ function classifyDigitColumn(scores) {
 // (no digit glyph inside), so the ten alternatives can be scored against the
 // per-column median/noise baseline. It intentionally ignores weak secondary
 // signals caused by paper texture or nearby handwriting.
-function classifyHTKNewIdentityColumn(scores) {
-  const ranked = rankBubbleEvidence(scores);
+function classifyHTKNewIdentityColumn(scores, region = 'sbd') {
+  // Blank-bubble HTK artwork benefits from the same regional sensitivity as
+  // legacy identity grids, while retaining its own lower thresholds because
+  // no printed digit glyph is inside these circles.
+  const cfg = region === 'code'
+    ? { ...IDENTITY_SENSITIVITY.code, minScore: 0.138, minContrast: 0.040, minMargin: 0.033,
+        minCoverage: 0.047, minStrongCoverage: 0.005, candidateScore: 0.095,
+        candidateContrast: 0.024, candidateCoverage: 0.030, doubleFirst: 0.185,
+        doubleSecond: 0.140, doubleMargin: 0.060 }
+    : { ...IDENTITY_SENSITIVITY.sbd, minScore: 0.142, minContrast: 0.042, minMargin: 0.035,
+        minCoverage: 0.048, minStrongCoverage: 0.0055, candidateScore: 0.098,
+        candidateContrast: 0.026, candidateCoverage: 0.031, doubleFirst: 0.190,
+        doubleSecond: 0.145, doubleMargin: 0.062 };
+  const ranked = rankIdentityBubbleEvidence(scores);
   const first = ranked.first, second = ranked.second;
-  const values = scores.map(s => s.score);
+  const values = (scores || []).map(s => Number(s?.score) || 0);
   const baseline = median(values);
   const noise = median(values.map(v => Math.abs(v - baseline)));
   const contrast = first.score - baseline;
   const margin = first.score - second.score;
-  const ratio = first.score > 0 ? second.score / first.score : 0;
-  const candidate = ranked.traceOnly ? ranked.trace.i :
-    (first.score >= 0.075 && contrast >= Math.max(0.04, noise * 2.2) ? first.i : null);
-  let selected = null, status = 'EMPTY';
-  if (ranked.traceOnly) {
-    status = 'RESIDUE';
-  } else if (first.score >= 0.075 && first.score < 0.48 && (first.edgeConfidence ?? 1) < 0.22) {
-    status = 'UNCERTAIN';
-  } else if (first.score >= 0.22 && second.score >= 0.19 && margin < 0.085
-      && isComparableDoublePair(first, second, 0.78)) {
+  const coverage = Number(first.coverage) || 0;
+  const strongCoverage = Number(first.strongCoverage) || 0;
+  const activeQuadrants = Number(first.activeQuadrants) || 0;
+  const spatialEvidence = activeQuadrants >= cfg.minQuadrants
+    || strongCoverage >= cfg.minStrongCoverage;
+  const double = first.score >= cfg.doubleFirst && second.score >= cfg.doubleSecond
+    && margin < cfg.doubleMargin && isComparableDoublePair(first, second, 0.78);
+  const selectedEvidence = first.score >= cfg.minScore
+    && contrast >= Math.max(cfg.minContrast, noise * 1.50)
+    && margin >= cfg.minMargin && coverage >= cfg.minCoverage && spatialEvidence;
+  const candidateEvidence = first.score >= cfg.candidateScore
+    && contrast >= Math.max(cfg.candidateContrast, noise * 1.30)
+    && coverage >= cfg.candidateCoverage;
+  let selected = null, candidate = null, status = 'EMPTY';
+  if (double) {
     status = 'DOUBLE';
-  } else if (first.score >= 0.17 && contrast >= Math.max(0.095, noise * 2.2)
-      && (margin >= 0.055 || ranked.trace) && first.coverage >= 0.09) {
+  } else if (selectedEvidence && (first.edgeConfidence ?? 1) >= 0.11) {
     selected = first.i;
-    status = ranked.trace ? 'RESIDUE' : 'MARKED';
-  } else if (first.score >= 0.11 && contrast >= 0.06 && (margin >= 0.04 || ranked.trace)
-      && first.coverage >= 0.06) {
-    selected = first.i;
-    status = ranked.trace ? 'RESIDUE' : 'MARKED';
-  } else if (candidate != null) {
+    status = 'MARKED';
+  } else if (candidateEvidence) {
+    candidate = first.i;
     status = 'UNCERTAIN';
   }
-  return { selected, candidate, status, top: first.score, second: second.score,
-    margin, baseline, contrast, noise, secondRatio: ratio,
+  return {
+    selected, candidate, status, top: first.score, second: second.score,
+    margin, baseline, contrast, noise, secondRatio: first.score > 0 ? second.score / first.score : 0,
     topMean: first.mean, secondMean: second.mean,
     topCoverage: first.coverage, secondCoverage: second.coverage,
-    confidence: first.score > 0 ? clamp((contrast / Math.max(0.08, first.score)) * (margin / Math.max(0.08, first.score)), 0, 1) : 0,
-    residueCandidate: ranked.trace?.i ?? null, residueOnly: ranked.traceOnly };
+    confidence: first.score > 0
+      ? clamp((contrast / Math.max(0.06, first.score)) * (margin / Math.max(0.06, first.score)), 0, 1) : 0,
+    residueCandidate: null, residueOnly: false, identityRegion: region,
+    sensitivity: cfg, ignoredDustCount: ranked.ignoredDustCount
+  };
 }
 
 function readDigitColumns(gray, w, h, xs, ys, offsets, zone = 'id', classifier = classifyChoice, profile = getTemplateProfile(), rowAdjustments = null) {
@@ -1645,15 +1758,18 @@ async function scanBitmap(bitmap, preferredOrientation = null, requestedCounts =
   }
   // When SBD scanning is disabled, skip only the SBD grid. Exam-code reading
   // remains mandatory and all answer-area recognition follows the same path.
-  const identityClassifier = profile.identityReadMode === 'blank-bubble-grid'
-    ? classifyHTKNewIdentityColumn : classifyChoice;
+  const identityClassifierFor = region => profile.identityReadMode === 'blank-bubble-grid'
+    ? scores => classifyHTKNewIdentityColumn(scores, region)
+    : scores => classifyIdentityDigitColumn(scores, region);
   const sbdDigits = readSbd
-    ? readDigitColumns(gray, w, h, profile.idX, profile.idY, offsets, 'id', identityClassifier, profile, identityRowAdjustments)
+    ? readDigitColumns(gray, w, h, profile.idX, profile.idY, offsets, 'id', identityClassifierFor('sbd'), profile, identityRowAdjustments)
     : [];
-  const codeDigits = readDigitColumns(gray, w, h, profile.codeX, profile.idY, offsets, 'id', identityClassifier, profile, identityRowAdjustments);
+  const codeDigits = readDigitColumns(gray, w, h, profile.codeX, profile.idY, offsets, 'id', identityClassifierFor('code'), profile, identityRowAdjustments);
   const sbd = readSbd ? sbdDigits.map(d => d.value == null ? '?' : d.value).join('') : '';
   const examCode = codeDigits.map(d => d.value == null ? '?' : d.value).join('');
-  const identityBubbleScores = [...(readSbd ? sbdDigits : []), ...codeDigits].flatMap(d => d.bubbles || []);
+  const identitySbdBubbleScores = (readSbd ? sbdDigits : []).flatMap(d => d.bubbles || []);
+  const identityCodeBubbleScores = codeDigits.flatMap(d => d.bubbles || []);
+  const identityBubbleScores = [...identitySbdBubbleScores, ...identityCodeBubbleScores];
   const p1BubbleScores = [], p2BubbleScores = [], p3BubbleScores = [];
   if (readSbd && (!/^[0-9]{8}$/.test(sbd) || sbdDigits.some(d => ['DOUBLE', 'UNCERTAIN'].includes(d.status)))) addWarning(warnings, 'Số báo danh chưa đủ 8 số, có ô chưa đọc rõ hoặc tô nhiều đáp án.');
   if (!/^[0-9]{4}$/.test(examCode) || codeDigits.some(d => ['DOUBLE', 'UNCERTAIN'].includes(d.status))) addWarning(warnings, 'Mã đề chưa đủ 4 số, có ô chưa đọc rõ hoặc tô nhiều đáp án.');
@@ -1710,7 +1826,11 @@ async function scanBitmap(bitmap, preferredOrientation = null, requestedCounts =
   }
 
   const imageQuality = {
+    // Keep aggregate identity quality for compatibility, while preserving
+    // separate SBD and exam-code diagnostics and warning decisions.
     identity: summarizeBubbleQuality(identityBubbleScores),
+    identitySbd: summarizeBubbleQuality(identitySbdBubbleScores),
+    identityCode: summarizeBubbleQuality(identityCodeBubbleScores),
     p1: summarizeBubbleQuality(p1BubbleScores),
     p2: summarizeBubbleQuality(p2BubbleScores),
     p3: summarizeBubbleQuality(p3BubbleScores)
@@ -1897,4 +2017,4 @@ self.onmessage = async (event) => {
 };
 
 // Pure helpers are exposed for deterministic automated tests only.
-self.__OMR_TEST__ = { readShortAnswer, decodeShortAnswerColumns, p3ColumnOverlayMode, p3BubbleOverlayColor, normalizeActiveCounts, classifyDigitColumn, classifyHTKNewIdentityColumn, detectHTKIdentityTicks, readDigitColumns, classifyChoice, getTemplateProfile, findSheetCandidates, buildPairsFromCorners, chooseSheetCandidate, buildAdaptiveThresholdMap, findPreselectionComponents, getCameraGeometryResult, captureQualityForBitmap, measureBubble, summarizeBubbleQuality, fitLocalBackgroundPlane, findSeverelyUnclearZones, addImageQualityWarnings, isDiscardableLightGraphite, isLikelyErasureTrace, isClearlyWeakerResidual, isComparableDoublePair, rankBubbleEvidence };
+self.__OMR_TEST__ = { readShortAnswer, decodeShortAnswerColumns, p3ColumnOverlayMode, p3BubbleOverlayColor, normalizeActiveCounts, classifyDigitColumn, classifyIdentityDigitColumn, classifyHTKNewIdentityColumn, detectHTKIdentityTicks, readDigitColumns, classifyChoice, getTemplateProfile, findSheetCandidates, buildPairsFromCorners, chooseSheetCandidate, buildAdaptiveThresholdMap, findPreselectionComponents, getCameraGeometryResult, captureQualityForBitmap, measureBubble, summarizeBubbleQuality, fitLocalBackgroundPlane, findSeverelyUnclearZones, addImageQualityWarnings, isDiscardableLightGraphite, isLikelyErasureTrace, isClearlyWeakerResidual, isComparableDoublePair, rankBubbleEvidence, rankIdentityBubbleEvidence, IDENTITY_SENSITIVITY };
