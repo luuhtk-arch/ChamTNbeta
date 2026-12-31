@@ -1,4 +1,4 @@
-# Chấm TN V.1.1.048
+# Chấm TN V.1.1.049
 
 ## Nâng cấp nhận dạng ánh sáng phức tạp và bút chì 2B
 
@@ -484,7 +484,7 @@ Lưu ý: ảnh đơn lẻ không thể phân biệt tuyệt đối một vết t
 
 Hướng dẫn kiểm thử các tình huống sửa đáp án bằng cách tẩy: `HUONG-DAN-KIEM-THU-1048.md`.
 
-## Điều chỉnh V.1.1.048 – Ưu tiên ô tô đậm hơn, vết tẩy chỉ cảnh báo
+## Điều chỉnh V.1.1.049 – Ưu tiên ô tô đậm hơn, vết tẩy chỉ cảnh báo
 
 - Thay đổi cách xử lý một câu có một ô tô rõ hơn và một ô có dấu chì yếu hơn: ô có điểm tô mạnh hơn được chọn làm đáp án nếu vượt điều kiện nhận dạng hiện hành.
 - Ô yếu hơn khi chênh lệch đủ rõ được tách thành `residueCandidate`, chỉ hiển thị vòng vàng để giáo viên rà soát; không đưa vào chuỗi đáp án, không ghép chữ số/câu trả lời và không tham gia tính điểm.
@@ -493,10 +493,25 @@ Hướng dẫn kiểm thử các tình huống sửa đáp án bằng cách tẩ
 - Áp dụng cùng nguyên tắc cho Phần I, Phần II, SBD/mã đề và các cột của Phần III. Ở Phần III, chỉ token được xác nhận mới được ghép thành đáp án; token vết tẩy là cảnh báo riêng.
 - Không thay đổi công thức tính điểm, cấu trúc dữ liệu đáp án, hình học mẫu phiếu, xử lý camera hoặc thống kê Cloudflare.
 
-### Kiểm thử V.1.1.048
+### Kiểm thử V.1.1.049
 
 - Kiểm thử tổng hợp trường hợp ô tô mới đậm hơn dấu tẩy, hai ô tô tương đương, chỉ còn vết tẩy mờ, nhận dạng cột SBD/mã đề HTK mới và ghép đáp án ngắn.
 - Xác nhận ô được chọn là ô có điểm tô mạnh hơn trong trường hợp chênh lệch đủ rõ; ô yếu hơn được tách khỏi đáp án và giữ trạng thái cảnh báo vàng.
 - Xác nhận hai ô có điểm gần nhau vẫn báo tô nhiều lựa chọn.
 - Chỉ thực hiện kiểm thử hàm phân loại với dữ liệu tổng hợp; chưa có ảnh quét gốc kèm đáp án chuẩn để xác nhận tỷ lệ chính xác trên phiếu thực tế.
 
+
+
+## Điều chỉnh V.1.1.049 – Giảm cảnh báo vàng do vết chì đã tẩy gần hết
+
+- Tăng ngưỡng phát hiện vết tẩy đơn lẻ: chỉ dấu chì còn lượng/diện tích đủ rõ, có đặc trưng thưa và khu trú mới tạo cảnh báo vàng. Graphite rất mờ, thưa sau khi tẩy gần hết được xem như nền và không tạo cảnh báo vàng.
+- Tăng yêu cầu tối thiểu đối với ô yếu hơn khi so với ô được chọn: điểm tô, độ phủ và mức chênh lệch phải đủ lớn; chênh lệch nhỏ hoặc vết yếu gần như đã tẩy sạch không bị tô vàng.
+- Giữ nguyên nguyên tắc ưu tiên ô có bằng chứng tô đậm hơn; khi dấu yếu đạt tiêu chí vết tẩy rõ thì chỉ hiển thị vàng, tuyệt đối không đưa vào đáp án/chuỗi ghép/tính điểm. Hai lựa chọn đều tô rõ và gần tương đương vẫn được nhận diện là tô nhiều.
+- Không thay đổi phép đo nền/ánh sáng, thuật toán tính điểm, hình học phiếu, xử lý camera hoặc thống kê Cloudflare.
+
+### Kiểm thử V.1.1.049
+
+- Kiểm thử hàm phát hiện vết tẩy với các mức dấu còn lại rất mờ, vết tẩy trung bình nhìn thấy rõ, và dấu tô hai lựa chọn tương đương.
+- Xác nhận vết còn lại ở dưới ngưỡng mới không phát sinh cảnh báo vàng; dấu còn đủ rõ và yếu hơn đáng kể vẫn được tách thành cảnh báo vàng; hai dấu tương đương vẫn không bị coi là vết tẩy.
+- Kiểm tra cú pháp JavaScript và cấu trúc gói ứng dụng.
+- Đây là kiểm thử hàm phân loại với dữ liệu tổng hợp; cần tiếp tục xác nhận bằng phiếu chụp thực tế và đáp án chuẩn.

@@ -1083,33 +1083,35 @@ function addImageQualityWarnings(warnings, imageQuality) {
   }
 }
 
-// A single very faint, sparse pencil trace is not enough to create an answer.
-// Keep this test deliberately narrow: a lightly filled 2B bubble must not be
-// discarded merely because its shading is uneven.
+// Conservative residual detection. Very faint graphite left after careful
+// erasing is common on real student sheets and must be treated as paper noise,
+// not surfaced as a yellow warning. Only a visibly remaining, sparse trace is
+// eligible; this threshold is deliberately above the faint 2B/noise range.
 function isLikelyErasureTrace(mark) {
   if (!mark) return false;
   const score = Number(mark.score) || 0;
   const coverage = Number(mark.coverage) || 0;
   const strongCoverage = Number(mark.strongCoverage) || 0;
   const activeQuadrants = Number(mark.activeQuadrants) || 0;
-  return score >= 0.055 && score < 0.30
-    && coverage >= 0.02 && coverage < 0.14
-    && strongCoverage < 0.035
+  return score >= 0.13 && score < 0.30
+    && coverage >= 0.06 && coverage < 0.14
+    && strongCoverage < 0.025
     && activeQuadrants <= 1;
 }
 
-// When two bubbles are present, follow the teacher's correction rule:
-// select the darker/stronger current mark and treat a clearly weaker mark as
-// erasure residue. Comparable strong marks remain a DOUBLE answer. Residue is
-// returned separately so it can be shown in yellow but never enters scoring.
+// When two bubbles are present, select the darker/stronger current mark. A
+// weaker bubble is yellow only when it still contains a meaningful amount of
+// graphite. Near-erased traces (low score/coverage) are ignored. Comparable
+// strong marks remain a DOUBLE answer. Yellow residue never enters scoring.
 function isClearlyWeakerResidual(strong, weak) {
   if (!strong || !weak) return false;
   const strongScore = Number(strong.score) || 0;
   const weakScore = Number(weak.score) || 0;
-  if (strongScore < 0.16 || weakScore < 0.075) return false;
+  const weakCoverage = Number(weak.coverage) || 0;
+  if (strongScore < 0.18 || weakScore < 0.12 || weakCoverage < 0.055) return false;
   const gap = strongScore - weakScore;
   const ratio = weakScore / Math.max(0.001, strongScore);
-  return ratio <= 0.80 && gap >= Math.max(0.04, strongScore * 0.18);
+  return ratio <= 0.70 && gap >= Math.max(0.065, strongScore * 0.24);
 }
 
 function rankBubbleEvidence(scores) {
