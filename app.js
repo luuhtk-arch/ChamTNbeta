@@ -873,14 +873,25 @@ function ensureKey(code) {
 function initWorker() {
   if (worker) return worker;
   try {
-    worker = new Worker('./scanner.worker.js?v=1.1.040');
+    worker = new Worker('./scanner.worker.js?v=1.1.043');
     worker.onmessage = (event) => {
-      const { id, result, error, type } = event.data || {};
+      const { id, result, error, type, stage } = event.data || {};
       const pending = workerPending.get(id);
       if (!pending) return;
+      if (error) {
+        workerPending.delete(id);
+        pending.reject(new Error(error));
+        return;
+      }
+      if (stage === 'recognized') {
+        // Keep the request pending: the worker is still rendering/encoding
+        // the annotated and warped images. Let the app score immediately.
+        try { pending.onProgress?.(result); }
+        catch (progressError) { console.error('Recognition progress handler:', progressError); }
+        return;
+      }
       workerPending.delete(id);
-      if (error) pending.reject(new Error(error));
-      else pending.resolve({ type, result });
+      pending.resolve({ type, result });
     };
     worker.onerror = (event) => {
       console.error('Scanner worker error:', event.message);
@@ -894,11 +905,11 @@ function initWorker() {
   }
 }
 
-function askWorker(type, bitmap, extra = {}) {
+function askWorker(type, bitmap, extra = {}, onProgress = null) {
   initWorker();
   const id = ++workerSeq;
   return new Promise((resolve, reject) => {
-    workerPending.set(id, { resolve, reject });
+    workerPending.set(id, { resolve, reject, onProgress });
     worker.postMessage({ id, type, bitmap, ...extra }, [bitmap]);
   }).then(v => v.result);
 }
@@ -2001,7 +2012,7 @@ function formatCameraScore(value) {
     : '—';
 }
 
-function showCameraResultBanner(record) {
+function showCameraResultBanner(record, options = {}) {
   if (!cameraStream || !document.body.classList.contains('camera-live')) return;
   const banner = $('cameraResultBanner');
   if (!banner) return;
@@ -2024,6 +2035,9 @@ function showCameraResultBanner(record) {
   document.body.classList.add('camera-result-visible');
   banner.classList.remove('is-visible');
   requestAnimationFrame(() => banner.classList.add('is-visible'));
+  // During the early-result phase, keep the score visible until image saving
+  // finishes. The final call restarts the normal 5-second display timer.
+  if (options.holdUntilFinalized) return;
   cameraResultTimer = setTimeout(() => {
     banner.classList.remove('is-visible');
     setTimeout(() => {
@@ -2107,16 +2121,70 @@ async function processPhoto(bitmap, originalBlob, filename, options = {}) {
   if (scanBusy) { bitmap.close?.(); toast('Đang xử lý phiếu trước.'); return null; }
   scanBusy = true;
   hideCameraResultBanner();
+  const processStartedAt = performance.now();
+  let recognizedScan = null;
+  let earlyRecord = null;
+  let earlyRefusalMessage = '';
+  let pointWasShown = false;
+  let pointPresentedAt = null;
+  let scoreMs = null;
+  let frozenContext = null;
+  let frozenId = options.id || recordId();
+  let frozenFormType = options.formType || activeFormType || 'BGD-TVL';
   $('qualityStatus').innerHTML = '<span class="status-dot"></span><span>Đang căn chỉnh và đọc ô…</span>';
+
+  const upsertRecordWithoutRecalculation = (record) => {
+    const previousIndex = records.findIndex(item => item.id === record.id);
+    if (previousIndex >= 0) records[previousIndex] = record;
+    else records.push(record);
+    // A newly scanned record has already been scored exactly once by
+    // resultFromScan(). Do not call recalculateAll(), which re-scores every
+    // historical record and rebuilds the whole results table during scanning.
+    const saveStartedAt = performance.now();
+    saveState();
+    const stateSaveMs = performance.now() - saveStartedAt;
+    updateScanCounters();
+    if ($('step3')?.classList.contains('active')) updateResultsUI();
+    return stateSaveMs;
+  };
+
+  const fallbackCommitAfterImageFailure = async (error) => {
+    if (!earlyRecord || !recognizedScan) return null;
+    const record = earlyRecord;
+    addWarningUnique(record.baseWarnings, 'Đã đọc và tính điểm nhưng không hoàn tất được ảnh đánh dấu; ảnh gốc được giữ để tránh mất kết quả.');
+    addWarningUnique(record.warnings, 'Đã đọc và tính điểm nhưng không hoàn tất được ảnh đánh dấu; ảnh gốc được giữ để tránh mất kết quả.');
+    const stateSaveMs = upsertRecordWithoutRecalculation(record);
+    try { await putImage(frozenId, originalBlob, null, null, filename || 'phieu.jpg', frozenFormType); }
+    catch (storageError) { console.warn('Không lưu được ảnh gốc dự phòng:', storageError); }
+    await renderLastScan(record, originalBlob).catch(() => {});
+    showCameraResultBanner(record);
+    const totalMs = performance.now() - processStartedAt;
+    updateScanPerformanceDisplay({
+      toScoreMs: pointPresentedAt == null ? null : pointPresentedAt - processStartedAt,
+      recognitionMs: recognizedScan.perf?.recognitionMs ?? null,
+      scoreMs,
+      imageFinalizeMs: null,
+      imageStoreMs: null,
+      stateSaveMs,
+      totalMs,
+      fallback: true
+    });
+    console.error('Đã giữ kết quả chấm dù bước hoàn thiện ảnh lỗi:', error);
+    $('qualityStatus').classList.add('good');
+    $('qualityStatus').innerHTML = '<span class="status-dot"></span><span>Đã có điểm · ảnh đánh dấu chưa hoàn tất</span>';
+    toast(`Đã giữ kết quả ${record.sbd || 'chưa rõ SBD'} · ${record.score == null ? 'chưa đủ dữ liệu tính điểm' : `${record.score.toFixed(2)} điểm`}; ảnh đánh dấu gặp lỗi.` , 5200);
+    return record;
+  };
+
   try {
-    const id = options.id || recordId();
-    const previousRecord = records.find(r => r.id === id);
+    const previousRecord = records.find(r => r.id === frozenId);
     // Freeze the exact session + form profile before awaiting the worker. This
-    // prevents a UI/session change from mixing HTK geometry with TVL metadata.
+    // prevents a UI/session change from mixing form geometry and score context.
     const sessionForScan = previousRecord ? getRecordSession(previousRecord) : getActiveSession();
     const sessionIdForScan = previousRecord?.sessionId || sessionForScan?.id || activeSessionId;
     const requestedFormType = options.formType || previousRecord?.formType || sessionForScan?.formType || activeFormType || 'BGD-TVL';
-    const formType = Object.prototype.hasOwnProperty.call(FORM_TYPES, requestedFormType) ? requestedFormType : 'BGD-TVL';
+    frozenFormType = Object.prototype.hasOwnProperty.call(FORM_TYPES, requestedFormType) ? requestedFormType : 'BGD-TVL';
+    const formType = frozenFormType;
     const scanConfig = sessionForScan?.config || config;
     const scanKeys = sessionForScan?.answerKeys || answerKeys;
     const scanSubject = previousRecord?.subject || sessionForScan?.subject || scanConfig.subject || config.subject;
@@ -2125,55 +2193,142 @@ async function processPhoto(bitmap, originalBlob, filename, options = {}) {
       : (options.preserveContext && previousRecord
           ? (previousRecord.sbdRequired !== undefined ? previousRecord.sbdRequired !== false : !!previousRecord.sbd)
           : true);
-    const scan = await askWorker('scan', bitmap, { ...(Number.isInteger(options.orientation) ? { orientation: options.orientation } : {}), ...(options.selectedCandidate?.corners?.length === 4 ? { selectedCandidate: options.selectedCandidate } : {}), activeCounts: { p1: scanConfig.p1, p2: scanConfig.p2, p3: scanConfig.p3 }, answerKeys: clone(scanKeys), formType, readSbd });
-    const sbdRequired = readSbd;
-    const refusalMessage = getScanRefusalMessage(
-      scan,
-      scanKeys,
-      sessionForScan?.scoringExceptions || scoringExceptions,
-      sbdRequired
-    );
-    if (refusalMessage) {
-      if (options.cameraCapture) {
-        lastCameraIdentityRejected = true;
-        showCameraIdentityError(refusalMessage);
-        $('qualityStatus').classList.remove('good');
-        $('qualityStatus').innerHTML = `<span class="status-dot"></span><span>${escapeHtml(refusalMessage)} · chưa lưu kết quả</span>`;
-      } else {
-        toast(refusalMessage, 5200);
-      }
-      // Reject before creating a record or persisting original/warped/annotated images.
-      return null;
-    }
-    const context = options.preserveContext && previousRecord
+    frozenContext = options.preserveContext && previousRecord
       ? { room: previousRecord.room, className: previousRecord.className, formType, sbdRequired: readSbd,
           sessionId: sessionIdForScan, subject: scanSubject }
       : { room: $('scanRoom')?.value.trim() || '', className: $('scanClass')?.value.trim() || '', formType,
           sessionId: sessionIdForScan, subject: scanSubject, sbdRequired: readSbd };
-    const record = resultFromScan(scan, id, filename || 'phieu.jpg', context);
+
+    const scan = await askWorker('scan', bitmap, {
+      ...(Number.isInteger(options.orientation) ? { orientation: options.orientation } : {}),
+      ...(options.selectedCandidate?.corners?.length === 4 ? { selectedCandidate: options.selectedCandidate } : {}),
+      activeCounts: { p1: scanConfig.p1, p2: scanConfig.p2, p3: scanConfig.p3 },
+      answerKeys: clone(scanKeys), formType, readSbd
+    }, (partialScan) => {
+      recognizedScan = partialScan;
+      const refusal = getScanRefusalMessage(partialScan, scanKeys, sessionForScan?.scoringExceptions || scoringExceptions, readSbd);
+      if (refusal) {
+        earlyRefusalMessage = refusal;
+        if (options.cameraCapture) {
+          lastCameraIdentityRejected = true;
+          showCameraIdentityError(refusal);
+          $('qualityStatus').classList.remove('good');
+          $('qualityStatus').innerHTML = `<span class="status-dot"></span><span>${escapeHtml(refusal)} · chưa lưu kết quả</span>`;
+        }
+        return;
+      }
+
+      // Decode has finished. Score this record now, before image annotation and
+      // PNG/JPEG encoding continue in the worker.
+      const scoreStartedAt = performance.now();
+      earlyRecord = resultFromScan(partialScan, frozenId, filename || 'phieu.jpg', frozenContext);
+      if (options.cameraCapture && options.readSbd === false) earlyRecord.sbd = '';
+      // scoreRecord() already applies the session's SBD review rules, so do
+      // not repeat that validation here.
+      scoreMs = performance.now() - scoreStartedAt;
+      if (options.cameraCapture) {
+        showCameraResultBanner(earlyRecord, { holdUntilFinalized: true });
+        $('qualityStatus').classList.add('good');
+        $('qualityStatus').innerHTML = '<span class="status-dot"></span><span>Đã đọc và tính điểm · đang hoàn thiện ảnh…</span>';
+        pointWasShown = true;
+        pointPresentedAt = performance.now();
+        playBeep();
+      }
+    });
+
+    const refusalMessage = earlyRefusalMessage || getScanRefusalMessage(
+      scan, scanKeys, sessionForScan?.scoringExceptions || scoringExceptions, readSbd
+    );
+    if (refusalMessage) {
+      if (options.cameraCapture) {
+        lastCameraIdentityRejected = true;
+        if (!earlyRefusalMessage) showCameraIdentityError(refusalMessage);
+        $('qualityStatus').classList.remove('good');
+        $('qualityStatus').innerHTML = `<span class="status-dot"></span><span>${escapeHtml(refusalMessage)} · chưa lưu kết quả</span>`;
+      } else if (!earlyRefusalMessage) {
+        toast(refusalMessage, 5200);
+      }
+      return null;
+    }
+
+    // Reuse the already-scored record from the early recognition event.
+    // This avoids calling scoreRecord a second time after image generation.
+    const record = earlyRecord || resultFromScan(scan, frozenId, filename || 'phieu.jpg', frozenContext);
     if (options.cameraCapture && options.readSbd === false) record.sbd = '';
-    const scanRoster = sessionForScan?.rosterSbd || rosterSbd;
-    const scanKeySet = sessionForScan?.answerKeys || scanKeys;
-    applyIdentityReviewStatus(record, record.warnings, scanRoster, !/^\d{4}$/.test(String(record.examCode || '')) || !Object.prototype.hasOwnProperty.call(scanKeySet, normalizeCode(record.examCode)));
+    if (options.cameraCapture && !pointWasShown) {
+      showCameraResultBanner(record);
+      pointWasShown = true;
+      pointPresentedAt = performance.now();
+      playBeep();
+    }
+
+    const imageFinalizeStartedAt = performance.now();
     const baseOverlayBlob = scan.overlayBlob || scan.warpedBlob || originalBlob;
     const overlayBlob = await addScoreSummaryOverlay(baseOverlayBlob, record);
-    await putImage(id, originalBlob, overlayBlob, scan.warpedBlob || null, filename || 'phieu.jpg', formType);
-    const previousIndex = records.findIndex(r => r.id === id);
-    if (previousIndex >= 0) records[previousIndex] = record;
-    else records.push(record);
-    recalculateAll(); updateScanCounters(); await renderLastScan(records.find(r => r.id === id) || record, overlayBlob);
+    const imageFinalizeMs = performance.now() - imageFinalizeStartedAt;
+
+    let imageStoreMs = null;
+    let imageStoreError = null;
+    const imageStoreStartedAt = performance.now();
+    try {
+      await putImage(frozenId, originalBlob, overlayBlob, scan.warpedBlob || null, filename || 'phieu.jpg', formType);
+    } catch (storageError) {
+      imageStoreError = storageError;
+      console.warn('Không lưu được ảnh phiếu:', storageError);
+    }
+    imageStoreMs = performance.now() - imageStoreStartedAt;
+
+    const stateSaveMs = upsertRecordWithoutRecalculation(record);
+    await renderLastScan(record, overlayBlob || originalBlob);
+    const totalMs = performance.now() - processStartedAt;
+    updateScanPerformanceDisplay({
+      toScoreMs: pointPresentedAt == null ? null : pointPresentedAt - processStartedAt,
+      recognitionMs: scan.perf?.recognitionMs ?? recognizedScan?.perf?.recognitionMs ?? null,
+      scoreMs,
+      overlayRenderMs: scan.perf?.overlayRenderMs ?? null,
+      overlayEncodeMs: scan.perf?.overlayEncodeMs ?? null,
+      warpedEncodeMs: scan.perf?.warpedEncodeMs ?? null,
+      imageFinalizeMs, imageStoreMs, stateSaveMs, totalMs,
+      imageStoreFailed: !!imageStoreError
+    });
     $('qualityStatus').classList.add('good');
     $('qualityStatus').innerHTML = '<span class="status-dot"></span><span>Đã chấm xong</span>';
     showCameraResultBanner(record);
-    playBeep();
-    toast(record.score == null ? (record.needsReview ? `Đã lưu ảnh ${filename || ''}; kiểm tra thông tin phiếu.` : `Đã lưu ảnh ${filename || ''}; chưa đủ dữ liệu để tính điểm.`) : `Đã chấm ${record.sbd || 'chưa rõ SBD'} · ${record.score.toFixed(2)} điểm${record.needsReview ? ` · ${reviewStatusLabel(record)}` : ''}.`);
+    if (imageStoreError) toast('Đã tính điểm nhưng không lưu được ảnh. Hãy kiểm tra dung lượng bộ nhớ trình duyệt.', 5200);
+    else toast(record.score == null ? (record.needsReview ? `Đã lưu ảnh ${filename || ''}; kiểm tra thông tin phiếu.` : `Đã lưu ảnh ${filename || ''}; chưa đủ dữ liệu để tính điểm.`) : `Đã chấm ${record.sbd || 'chưa rõ SBD'} · ${record.score.toFixed(2)} điểm${record.needsReview ? ` · ${reviewStatusLabel(record)}` : ''}.`);
     return record;
   } catch (err) {
+    if (earlyRecord && recognizedScan) return await fallbackCommitAfterImageFailure(err);
     console.error(err);
     toast('Không xử lý được ảnh: ' + err.message);
     $('qualityStatus').innerHTML = '<span class="status-dot"></span><span>Lỗi xử lý ảnh</span>';
     return null;
-  } finally { scanBusy = false; }
+  } finally {
+    scanBusy = false;
+  }
+}
+
+function updateScanPerformanceDisplay(perf = {}) {
+  const el = $('scanPerf');
+  if (!el) return;
+  const fmt = value => value == null || value === '' || !Number.isFinite(Number(value)) ? '—' : `${Math.round(Number(value))} ms`;
+  const parts = [
+    `Hiện điểm ${fmt(perf.toScoreMs)}`,
+    `Nhận dạng ${fmt(perf.recognitionMs)}`,
+    `Tính điểm ${fmt(perf.scoreMs)}`,
+    `Ảnh ${fmt(perf.imageFinalizeMs)}`,
+    `Lưu ${fmt(perf.imageStoreMs)}`,
+    `Lưu dữ liệu ${fmt(perf.stateSaveMs)}`
+  ];
+  el.textContent = parts.join(' · ');
+  el.title = [
+    `Worker vẽ overlay: ${fmt(perf.overlayRenderMs)}`,
+    `Mã hóa overlay: ${fmt(perf.overlayEncodeMs)}`,
+    `Mã hóa ảnh đã nắn: ${fmt(perf.warpedEncodeMs)}`,
+    `Tổng thời gian: ${fmt(perf.totalMs)}`,
+    perf.fallback ? 'Đã dùng ảnh gốc dự phòng do lỗi hoàn thiện ảnh.' : '',
+    perf.imageStoreFailed ? 'Không lưu được ảnh vào IndexedDB.' : ''
+  ].filter(Boolean).join('\n');
 }
 
 function recordsForLastScanPreview(record) {

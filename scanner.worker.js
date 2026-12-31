@@ -1332,7 +1332,8 @@ function normalizeActiveCounts(input = {}) {
   };
 }
 
-async function scanBitmap(bitmap, preferredOrientation = null, requestedCounts = null, requestedAnswerKeys = null, formType = 'BGD-TVL', selectedCandidate = null, readSbd = true) {
+async function scanBitmap(bitmap, preferredOrientation = null, requestedCounts = null, requestedAnswerKeys = null, formType = 'BGD-TVL', selectedCandidate = null, readSbd = true, onRecognized = null) {
+  const scanStartedAt = performance.now();
   const profile = getTemplateProfile(formType);
   const activeCounts = normalizeActiveCounts(requestedCounts || {});
   // A camera capture explicitly passes 0 and is never rotated. Uploaded image
@@ -1466,8 +1467,16 @@ async function scanBitmap(bitmap, preferredOrientation = null, requestedCounts =
   const answers = { sbd, examCode, p1, p1Status, p2, p2Status, p3, p3Status, p3Meta,
     idStates: { sbd: sbdDigits.map(d => d.status), code: codeDigits.map(d => d.status) },
     diagnostics: { markerCount: best.markers.length, outerFiducials: fiducials.length, localAnchors: offsets.length, localAnchorGroups: groupCounts, identityGuideBars: identityGuides.detected, identityGuideBarsExpected: identityGuides.total, identityGridRefined: !!identityRowAdjustments, identityRowAdjustments: identityRowAdjustments || null, identityReadMode: profile.identityReadMode || 'legacy-printed-digit', identitySbdColumns: sbdDigits.map(d => ({ value: d.value, status: d.status, top: d.top, second: d.second, margin: d.margin, baseline: d.baseline, contrast: d.contrast, confidence: d.confidence })), identityCodeColumns: codeDigits.map(d => ({ value: d.value, status: d.status, top: d.top, second: d.second, margin: d.margin, baseline: d.baseline, contrast: d.contrast, confidence: d.confidence })), activeCounts, orientation: best.angle, sharpness: Math.round(analyzeBlur(gray, w, h)) } };
+  const recognitionMs = performance.now() - scanStartedAt;
+  const recognizedResult = { valid: true, warnings, markerCount: best.markers.length, fiducialCount: fiducials.length, orientation: best.angle, answers,
+    perf: { recognitionMs } };
+  // Send the decoded answers before the more expensive overlay rendering and
+  // image encoding. The main thread can score and show the result while this
+  // worker continues preparing the annotated images.
+  if (typeof onRecognized === 'function') onRecognized(recognizedResult);
   const expectedKey = requestedAnswerKeys && requestedAnswerKeys[examCode] ? requestedAnswerKeys[examCode] : null;
 
+  const overlayRenderStartedAt = performance.now();
   const canvas = new OffscreenCanvas(w, h);
   const ctx = canvas.getContext('2d');
   ctx.putImageData(warped, 0, 0);
@@ -1567,11 +1576,18 @@ async function scanBitmap(bitmap, preferredOrientation = null, requestedCounts =
   ctx.fillStyle = 'rgba(255,255,255,.9)'; ctx.fillRect(24, 12, 490, 42);
   ctx.fillStyle = '#122033'; ctx.font = 'bold 20px sans-serif';
   ctx.fillText(`SBD: ${sbd}   Mã đề: ${examCode}`, 36, 40);
+  const overlayRenderMs = performance.now() - overlayRenderStartedAt;
+  const overlayEncodeStartedAt = performance.now();
   const overlayBlob = await canvas.convertToBlob({ type: 'image/png' });
+  const overlayEncodeMs = performance.now() - overlayEncodeStartedAt;
+  const warpedEncodeStartedAt = performance.now();
   const warpedCanvas = new OffscreenCanvas(w, h);
   warpedCanvas.getContext('2d').putImageData(warped, 0, 0);
   const warpedBlob = await warpedCanvas.convertToBlob({ type: 'image/jpeg', quality: 0.88 });
-  return { valid: true, warnings, markerCount: best.markers.length, fiducialCount: fiducials.length, orientation: best.angle, answers, overlayBlob, warpedBlob };
+  const warpedEncodeMs = performance.now() - warpedEncodeStartedAt;
+  const perf = { recognitionMs, overlayRenderMs, overlayEncodeMs, warpedEncodeMs,
+    workerTotalMs: performance.now() - scanStartedAt };
+  return { valid: true, warnings, markerCount: best.markers.length, fiducialCount: fiducials.length, orientation: best.angle, answers, overlayBlob, warpedBlob, perf };
 }
 
 self.onmessage = async (event) => {
@@ -1587,9 +1603,10 @@ self.onmessage = async (event) => {
       bitmap.close?.();
       self.postMessage({ id, type, result });
     } else if (type === 'scan') {
-      const result = await scanBitmap(bitmap, orientation, activeCounts, answerKeys, formType, selectedCandidate, readSbd !== false);
+      const result = await scanBitmap(bitmap, orientation, activeCounts, answerKeys, formType, selectedCandidate, readSbd !== false,
+        recognized => self.postMessage({ id, type, stage: 'recognized', result: recognized }));
       bitmap.close?.();
-      self.postMessage({ id, type, result });
+      self.postMessage({ id, type, stage: 'complete', result });
     } else {
       bitmap.close?.();
       throw new Error('Loại tác vụ không hợp lệ');

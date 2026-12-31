@@ -2054,3 +2054,6 @@ body.camera-live .scan-session-divider{height:28px!important;}
 }
 
 /* V1.1.042 — new HTK blank-bubble identity grid uses the same outer sheet guide. */
+
+/* V1.1.043 – allow the scan timing diagnostics to wrap on narrow screens. */
+.quality-item-perf{align-items:flex-start;gap:10px}.quality-item-perf b{max-width:72%;text-align:right;line-height:1.45;white-space:normal;overflow-wrap:anywhere}

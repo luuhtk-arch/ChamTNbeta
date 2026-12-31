@@ -1,4 +1,4 @@
-# Chấm TN V.1.1.042
+# Chấm TN V.1.1.043
 
 ## Bộ lọc Kết quả tuần tự theo Phiên → Phòng/Lớp
 
@@ -401,3 +401,23 @@ Bản này bổ sung một lớp tiền xử lý để phát hiện và chọn v
 - Kiểm tra phân loại tổng hợp cho lưới 10 chữ số: một ô đơn được tô → `MARKED`; một ô vượt trội kèm tín hiệu phụ phù hợp vết tẩy → `RESIDUE`; hai ô tô tương đương → `DOUBLE`.
 - Kiểm tra cú pháp JavaScript, JSON manifest, ID giao diện không trùng và toàn bộ tài nguyên tĩnh được tham chiếu đều tồn tại.
 
+
+
+## V.1.1.043 – Ưu tiên hiện điểm sau khi đọc ô
+
+- Worker gửi một sự kiện `recognized` ngay sau khi hoàn tất căn chỉnh và đọc SBD, mã đề, Phần I, II, III; sau đó tiếp tục dựng ảnh đánh dấu và mã hóa ảnh ở phía Worker.
+- Main thread kiểm tra điều kiện từ chối chấm và gọi `resultFromScan()` đúng một lần ngay khi nhận sự kiện `recognized`; với camera, điểm được hiển thị trong banner trong lúc ảnh tiếp tục hoàn thiện.
+- Khi Worker hoàn tất, ứng dụng dùng lại bản ghi đã tính điểm sớm, không gọi `scoreRecord()` lần thứ hai.
+- Bỏ gọi `recalculateAll()` sau mỗi phiếu mới. Ứng dụng chỉ thêm/cập nhật bản ghi vừa chấm, lưu trạng thái một lần, cập nhật bộ đếm và chỉ dựng lại bảng nếu người dùng đang ở bước Kết quả.
+- Ảnh overlay, ảnh đã nắn, chèn điểm và lưu IndexedDB vẫn được hoàn tất đầy đủ sau khi điểm đã hiện. Nếu bước hoàn thiện ảnh gặp lỗi sau khi đã nhận dạng, ứng dụng vẫn giữ bản ghi điểm và lưu ảnh gốc làm phương án dự phòng, kèm cảnh báo.
+- Bổ sung chẩn đoán: thời gian từ lúc bắt đầu đến khi hiện điểm, nhận dạng, tính điểm, mã hóa ảnh, hoàn thiện ảnh, lưu IndexedDB và lưu dữ liệu phiên.
+- Không thay đổi hàm `scoreRecord()`, công thức điểm, ngoại lệ chấm, bộ nhận dạng HTK cũ/mới, TVL hoặc quy tắc phân loại ô.
+
+## Kiểm tra V.1.1.043
+
+- Kiểm tra cú pháp `app.js`, `scanner.worker.js`, `sw.js` và JSON manifest.
+- Kiểm tra luồng Worker có hai giai đoạn: `recognized` không kết thúc request; `complete` mới resolve Promise.
+- Kiểm tra luồng `processPhoto()` tái sử dụng bản ghi đã chấm sớm, không gọi `recalculateAll()` sau chấm và không tính lại bản ghi lần thứ hai.
+- Kiểm tra đường dự phòng: nếu hoàn thiện ảnh lỗi sau sự kiện nhận dạng, bản ghi điểm vẫn được giữ và lưu ảnh gốc nếu IndexedDB hoạt động.
+- Bổ sung hàng chẩn đoán thời gian xử lý; kiểm tra ID giao diện không trùng lặp và tài nguyên tĩnh tồn tại.
+- Không thử nghiệm trực tiếp trên điện thoại trong bản phát triển này; cần đo thực tế trên thiết bị sử dụng để so sánh thời gian hiện điểm.
