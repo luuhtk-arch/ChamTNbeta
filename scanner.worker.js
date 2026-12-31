@@ -1093,46 +1093,79 @@ function addImageQualityWarnings(warnings, imageQuality) {
   }
 }
 
-// Conservative residual detection. Very faint graphite left after careful
-// erasing is common on real student sheets and must be treated as paper noise,
-// not surfaced as a yellow warning. Only a visibly remaining, sparse trace is
-// eligible; this threshold is deliberately above the faint 2B/noise range.
+// Very faint, sparse graphite after erasing is intentionally ignored rather
+// than shown yellow. This also means a genuinely very light, tiny 2B mark can
+// be missed; that trade-off follows the classroom pattern that students
+// generally fill dark and very light fills are uncommon.
+function isDiscardableLightGraphite(mark) {
+  if (!mark) return false;
+  const score = Number(mark.score) || 0;
+  const coverage = Number(mark.coverage) || 0;
+  const strongCoverage = Number(mark.strongCoverage) || 0;
+  const activeQuadrants = Number(mark.activeQuadrants) || 0;
+  return score >= 0.075 && score < 0.22
+    && coverage < 0.11
+    && strongCoverage < 0.012
+    && activeQuadrants <= 1;
+}
+
+// Yellow is reserved for a visible, sparse graphite trace. Dust-like marks
+// and very weak isolated 2B marks are filtered separately and do not produce
+// a warning or enter answer construction.
 function isLikelyErasureTrace(mark) {
   if (!mark) return false;
   const score = Number(mark.score) || 0;
   const coverage = Number(mark.coverage) || 0;
   const strongCoverage = Number(mark.strongCoverage) || 0;
   const activeQuadrants = Number(mark.activeQuadrants) || 0;
-  // Raised from the previous build: faint dust and tiny fragments left after
-  // careful erasing are treated as paper noise. A yellow trace now requires
-  // both a visibly measurable graphite amount and a sparse, non-fill shape.
-  return score >= 0.18 && score < 0.34
-    && coverage >= 0.085 && coverage < 0.17
-    && strongCoverage < 0.025
+  return score >= 0.22 && score < 0.34
+    && coverage >= 0.105 && coverage < 0.18
+    && strongCoverage < 0.018
     && activeQuadrants <= 1;
 }
 
-// When two bubbles are present, select the darker/stronger current mark. The
-// secondary mark is yellow only when it is itself visible and substantially
-// weaker. This avoids yellow warnings from faint eraser dust, paper texture,
-// and small illumination variations. Comparable marks remain DOUBLE.
-// Yellow residue never enters answer construction or scoring.
+// A second bubble becomes yellow only when there is strong evidence of a
+// darker, well-formed current answer and the weaker bubble contains mostly
+// low-intensity residual graphite. Small light 2B marks are not enough to
+// trigger yellow. Yellow residue never enters answer construction/scoring.
 function isClearlyWeakerResidual(strong, weak) {
   if (!strong || !weak) return false;
   const strongScore = Number(strong.score) || 0;
   const weakScore = Number(weak.score) || 0;
+  const strongCoverage = Number(strong.coverage) || 0;
   const weakCoverage = Number(weak.coverage) || 0;
-  if (strongScore < 0.20 || weakScore < 0.16 || weakCoverage < 0.075) return false;
+  const strongCore = Number(strong.strongCoverage) || 0;
+  const weakCore = Number(weak.strongCoverage) || 0;
+  const strongQuadrants = Number(strong.activeQuadrants) || 0;
+  if (strongScore < 0.24 || strongCoverage < 0.10 || strongCore < 0.035 || strongQuadrants < 2) return false;
+  if (weakScore < 0.20 || weakCoverage < 0.09) return false;
+  // The secondary mark must have substantially less dark core than the
+  // dominant mark; a broad, genuinely filled light 2B answer is not yellowed.
+  if (weakCore > Math.max(0.018, strongCore * 0.50)) return false;
   const gap = strongScore - weakScore;
   const ratio = weakScore / Math.max(0.001, strongScore);
-  return ratio <= 0.68 && gap >= Math.max(0.085, strongScore * 0.25);
+  return ratio <= 0.62 && gap >= Math.max(0.10, strongScore * 0.30);
+}
+
+function isComparableDoublePair(first, second, minRatio = 0.78) {
+  if (!first || !second) return false;
+  const firstScore = Number(first.score) || 0;
+  const secondScore = Number(second.score) || 0;
+  if (firstScore <= 0 || secondScore <= 0) return false;
+  const scoreRatio = secondScore / firstScore;
+  const coverageRatio = (Number(second.coverage) || 0) / Math.max(0.001, Number(first.coverage) || 0);
+  const coreRatio = (Number(second.strongCoverage) || 0) / Math.max(0.001, Number(first.strongCoverage) || 0);
+  return scoreRatio >= minRatio && coverageRatio >= 0.62 && coreRatio >= 0.38;
 }
 
 function rankBubbleEvidence(scores) {
   const ranked = scores.map((mark, i) => ({ ...mark, i }))
     .sort((a, b) => (Number(b.score) || 0) - (Number(a.score) || 0));
-  const traces = ranked.filter(isLikelyErasureTrace);
-  const coherent = ranked.filter(mark => (Number(mark.score) || 0) >= 0.075 && !isLikelyErasureTrace(mark));
+  const ignoredDust = ranked.filter(isDiscardableLightGraphite);
+  const ignoredDustIndices = new Set(ignoredDust.map(mark => mark.i));
+  const eligible = ranked.filter(mark => !ignoredDustIndices.has(mark.i));
+  const traces = eligible.filter(isLikelyErasureTrace);
+  const coherent = eligible.filter(mark => (Number(mark.score) || 0) >= 0.075 && !isLikelyErasureTrace(mark));
   const firstRaw = coherent[0] || null;
   const weakerResidues = firstRaw
     ? coherent.slice(1).filter(mark => isClearlyWeakerResidual(firstRaw, mark))
@@ -1150,6 +1183,7 @@ function rankBubbleEvidence(scores) {
     traceOnly: residueMarks.length > 0 && candidates.length === 0,
     traceCount: residueMarks.length,
     weakerResidueCount: weakerResidues.length,
+    ignoredDustCount: ignoredDust.length,
     residueIndices: residueMarks.map(mark => mark.i)
   };
 }
@@ -1164,9 +1198,12 @@ function classifyChoice(scores) {
   } else if (first.score >= 0.075 && first.score < 0.48 && (first.edgeConfidence ?? 1) < 0.22) {
     status = 'UNCERTAIN';
     candidate = first.i;
-  } else if (first.score >= 0.23 && second.score >= 0.20 && first.score - second.score < 0.13) {
+  } else if (first.score >= 0.23 && second.score >= 0.20 && first.score - second.score < 0.13
+      && isComparableDoublePair(first, second, 0.78)) {
     status = 'DOUBLE';
-  } else if (first.score >= 0.23 && (first.score - second.score >= 0.11 || ranked.trace)) {
+  } else if (first.score >= 0.23) {
+    // Prefer the dominant mark; a weak secondary mark is ignored unless it
+    // meets the stricter residual criteria above.
     selected = first.i;
     status = ranked.trace ? 'RESIDUE' : 'MARKED';
   } else if (first.score >= 0.17 && ranked.trace
@@ -1200,7 +1237,8 @@ function classifyDigitColumn(scores) {
     status = 'RESIDUE';
   } else if (first.score >= 0.075 && first.score < 0.48 && (first.edgeConfidence ?? 1) < 0.22) {
     status = 'UNCERTAIN';
-  } else if (first.score >= 0.22 && second.score >= 0.16 && margin < 0.075) {
+  } else if (first.score >= 0.22 && second.score >= 0.16 && margin < 0.075
+      && isComparableDoublePair(first, second, 0.78)) {
     status = 'DOUBLE';
   } else if (first.score >= 0.17 && contrast >= 0.095 && (margin >= 0.055 || ranked.trace)) {
     selected = first.i;
@@ -1239,7 +1277,8 @@ function classifyHTKNewIdentityColumn(scores) {
     status = 'RESIDUE';
   } else if (first.score >= 0.075 && first.score < 0.48 && (first.edgeConfidence ?? 1) < 0.22) {
     status = 'UNCERTAIN';
-  } else if (first.score >= 0.22 && second.score >= 0.19 && margin < 0.085) {
+  } else if (first.score >= 0.22 && second.score >= 0.19 && margin < 0.085
+      && isComparableDoublePair(first, second, 0.78)) {
     status = 'DOUBLE';
   } else if (first.score >= 0.17 && contrast >= Math.max(0.095, noise * 2.2)
       && (margin >= 0.055 || ranked.trace) && first.coverage >= 0.09) {
@@ -1858,4 +1897,4 @@ self.onmessage = async (event) => {
 };
 
 // Pure helpers are exposed for deterministic automated tests only.
-self.__OMR_TEST__ = { readShortAnswer, decodeShortAnswerColumns, p3ColumnOverlayMode, p3BubbleOverlayColor, normalizeActiveCounts, classifyDigitColumn, classifyHTKNewIdentityColumn, detectHTKIdentityTicks, readDigitColumns, classifyChoice, getTemplateProfile, findSheetCandidates, buildPairsFromCorners, chooseSheetCandidate, buildAdaptiveThresholdMap, findPreselectionComponents, getCameraGeometryResult, captureQualityForBitmap, measureBubble, summarizeBubbleQuality, fitLocalBackgroundPlane, findSeverelyUnclearZones, addImageQualityWarnings, isLikelyErasureTrace, isClearlyWeakerResidual, rankBubbleEvidence };
+self.__OMR_TEST__ = { readShortAnswer, decodeShortAnswerColumns, p3ColumnOverlayMode, p3BubbleOverlayColor, normalizeActiveCounts, classifyDigitColumn, classifyHTKNewIdentityColumn, detectHTKIdentityTicks, readDigitColumns, classifyChoice, getTemplateProfile, findSheetCandidates, buildPairsFromCorners, chooseSheetCandidate, buildAdaptiveThresholdMap, findPreselectionComponents, getCameraGeometryResult, captureQualityForBitmap, measureBubble, summarizeBubbleQuality, fitLocalBackgroundPlane, findSeverelyUnclearZones, addImageQualityWarnings, isDiscardableLightGraphite, isLikelyErasureTrace, isClearlyWeakerResidual, isComparableDoublePair, rankBubbleEvidence };

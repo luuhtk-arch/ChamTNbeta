@@ -1,18 +1,18 @@
-# Chấm TN V.1.1.051
+# Chấm TN V.1.1.052
 
-## V.1.1.051 – Giảm cảnh báo vàng do vết chì tồn dư quá nhạy
+## V.1.1.052 – Giảm thêm cảnh báo vàng, ưu tiên dấu tô đậm rõ ràng
 
-- Nâng ngưỡng phát hiện dấu chì tồn dư đơn lẻ: yêu cầu điểm dấu chì và tỷ lệ phủ cao hơn; vết bụi chì rất mờ/thưa sau khi tẩy gần hết được xem là nền.
-- Siết điều kiện nhận diện ô thứ hai là vết tẩy: cần lượng graphite đủ nhìn thấy, tỷ lệ phủ tối thiểu và chênh lệch rõ hơn so với ô được chọn.
-- Giữ nguyên ưu tiên ô có bằng chứng tô mạnh hơn; hai ô có dấu tô gần tương đương vẫn được xử lý là tô nhiều lựa chọn/không chắc chắn, không tự suy đoán.
-- Giữ nguyên độ phân giải V.1.1.050 (1800 px ảnh định hướng, 1400 px sau nắn), phép đo bút chì 2B và thuật toán tính điểm.
-- Vết vàng tiếp tục chỉ là cảnh báo hiển thị, không tham gia ghép đáp án hoặc tính điểm.
+- Bỏ qua các dấu graphite rất nhẹ, thưa và chỉ tập trung ở một vùng nhỏ; nhóm này không tạo cảnh báo vàng và không tham gia ghép đáp án.
+- Chỉ đánh dấu vàng vết chì đơn lẻ khi dấu còn đủ rõ, phân bố thưa và có đặc trưng phù hợp với graphite tồn dư.
+- Với hai ô cùng một câu, chỉ cảnh báo vàng ô yếu hơn khi ô mạnh có bằng chứng tô rõ và ô yếu có lõi đậm thấp đáng kể; điều kiện so sánh chặt hơn bản trước.
+- Siết điều kiện tô nhiều lựa chọn: hai ô phải có bằng chứng tương đối cân bằng về điểm, diện tích và lõi đậm. Khi một ô vượt trội rõ, ưu tiên ô đó; ô phụ không đủ điều kiện chỉ bị bỏ qua, không tự động thành đáp án.
+- Đánh đổi có chủ đích: nét 2B rất nhẹ, rất nhỏ và chỉ xuất hiện ở một góc có thể bị bỏ qua. Trường hợp này được xem là hiếm theo thực tế sử dụng mà người dùng mô tả. Nét 2B nhẹ nhưng phân bố đủ rộng vẫn được giữ trong phân loại bình thường.
+- Giữ nguyên độ phân giải 1800/1400 px, hình học ba mẫu phiếu, đo ánh sáng cục bộ và công thức tính điểm.
+- Mọi dấu vàng vẫn chỉ để rà soát, không ghép vào đáp án và không tính điểm.
 
-**Lưu ý kiểm chứng:** ngưỡng được điều chỉnh theo hướng giảm cảnh báo giả; cần kiểm tra trên cùng bộ phiếu thực tế để xác nhận không bỏ sót vết tẩy còn rõ và không làm mất đáp án 2B tô nhẹ.
+**Lưu ý kiểm chứng:** các ngưỡng mới cần được kiểm tra trên cùng bộ phiếu thực tế để xác nhận giảm cảnh báo vàng mà không bỏ sót nét tô cần chấm.
 
 ---
-
-
 
 ## V.1.1.050 – Tăng độ phân giải ảnh nhận dạng (cấu hình thử nghiệm)
 
