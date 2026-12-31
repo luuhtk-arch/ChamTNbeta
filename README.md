@@ -1,4 +1,4 @@
-# Chấm TN V.1.1.046
+# Chấm TN V.1.1.047
 
 ## Nâng cấp nhận dạng ánh sáng phức tạp và bút chì 2B
 
@@ -10,7 +10,7 @@
 - Khi một vùng đọc có ít nhất 24 ô, từ 85% ô có viền rất yếu và điểm viền trung vị dưới 5,5, ứng dụng từ chối chấm và không lưu phiếu; thông báo yêu cầu chụp lại.
 - Không thay đổi tọa độ, kích thước hay hình học của các mẫu BGD-HTK cũ/mới và BGD-TVL; không thay đổi cấu trúc đáp án hoặc công thức tính điểm. Các thay đổi nhận dạng được xử lý trong Web Worker, không dùng dịch vụ hoặc thư viện ngoài.
 
-## Kiểm tra V.1.1.046
+## Kiểm tra V.1.1.047
 
 - Kiểm tra cú pháp JavaScript của `app.js`, `scanner.worker.js`, `sw.js` và JSON của manifest.
 - Kiểm thử tổng hợp: nền giấy trắng; nền tối có gradient bóng; dấu tô 2B nhẹ/đậm; viền ô bị nhòe; phân loại ô cần kiểm tra khi độ tin cậy viền thấp.
@@ -470,3 +470,16 @@ Bản này bổ sung một lớp tiền xử lý để phát hiện và chọn v
 - Xóa chỉ các bản ghi và ảnh thuộc nhóm đang chọn; giữ nguyên các phòng/lớp khác, danh sách học sinh, cấu hình phiên và đáp án.
 - Khi ảnh phiếu vừa chấm thuộc nhóm bị xóa, làm mới thẻ phiếu vừa chấm từ bản ghi còn lại; nếu không thuộc nhóm bị xóa thì giữ nguyên.
 - Không thay đổi scanner.worker.js, thuật toán nhận dạng, tính điểm, camera hoặc chức năng xuất.
+
+
+## Điều chỉnh V.1.1.047 sau kiểm thử
+
+- Phân tích hình thái vùng chì trong từng ô bằng độ phủ, phần lõi đậm và số góc có dấu chì. Dấu chì mờ, thưa, chỉ khu trú ở một phần ô được xem là ứng viên vết tẩy.
+- Khi một lựa chọn có dấu chì dạng vết tẩy đậm hơn lựa chọn khác nhưng lựa chọn kia có vùng tô phân bố đầy đủ hơn, ưu tiên lựa chọn có bằng chứng tô rõ hơn và cảnh báo dấu vết tẩy.
+- Nếu chỉ còn dấu chì mờ có đặc trưng vết tẩy, không tự chọn làm đáp án; chuyển sang cảnh báo rà soát.
+- Giảm cảnh báo chất lượng dựa riêng vào độ tương phản viền in và bóng gradient đã được chuẩn hóa. Chỉ từ chối vùng ở trường hợp gần như mất hoàn toàn đặc trưng ô và còn nhiễu nền rất cao.
+- Giữ nguyên công thức tính điểm, hình học mẫu phiếu và ngưỡng lấy nét tổng thể trước khi chụp.
+
+Lưu ý: ảnh đơn lẻ không thể phân biệt tuyệt đối một vết tẩy và nét 2B tô rất nhẹ nếu chúng có hình thái/cường độ giống nhau. Những trường hợp mơ hồ được giữ ở trạng thái cần rà soát, không tự suy đoán.
+
+Hướng dẫn kiểm thử các tình huống tẩy và tô bút chì 2B: `HUONG-DAN-KIEM-THU-1047.md`.
