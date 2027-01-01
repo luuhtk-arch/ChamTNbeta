@@ -1,4 +1,4 @@
-# Chấm TN V.1.1.060
+# Chấm TN V.1.1.061
 
 ## Mở rộng AI hậu kiểm sau khi OpenCV chấm xong
 
@@ -40,7 +40,7 @@
 
 File có sheet **Bảng điểm chính thức**, **Nhật ký AI** và **Thông tin**. Cột Ghi chú AI ghi rõ bài/câu/cột có đáp án thay đổi do AI hoặc giáo viên. Nhật ký lưu đáp án OpenCV ban đầu, giá trị AI/giáo viên chốt, độ tin cậy, quyết định, lý do và thời điểm.
 
-## Sửa lỗi Gemini API ở V.1.1.060
+## Sửa lỗi Gemini API ở V.1.1.061
 
 - Sửa `response_format` theo public Gemini API Interactions `v1beta`: dùng một object `{type, mime_type, schema}` thay vì array.
 - Nút kiểm tra kết nối gửi một yêu cầu Interactions JSON nhỏ, không chỉ kiểm tra metadata mô hình.
@@ -60,7 +60,15 @@ File có sheet **Bảng điểm chính thức**, **Nhật ký AI** và **Thông 
 ## Triển khai
 
 1. Sao lưu website hiện tại.
-2. Giải nén và tải toàn bộ nội dung V.1.1.060 lên hosting tĩnh.
+2. Giải nén và tải toàn bộ nội dung V.1.1.061 lên hosting tĩnh.
 3. Nếu đã cấu hình Cloudflare thống kê, giữ endpoint thật trong `usage-stats-config.js`; gói phát hành để trống endpoint mặc định.
 4. Mở lại PWA để nhận cache mới.
 5. Thử AI trên một nhóm phiếu thực tế, đối chiếu với giáo viên trước khi xuất điểm chính thức.
+
+
+## Sửa lỗi mạng/CORS Gemini ở V.1.1.061
+
+- Bỏ header tùy chỉnh `Api-Revision` khỏi lệnh `fetch` gọi Interactions API. Header này làm trình duyệt gửi CORS preflight `OPTIONS`; Gemini API không cho phép header `api-revision` trong preflight trên đường gọi trực tiếp từ browser, vì vậy trình duyệt chặn request trước khi API xử lý.
+- Giữ lại hai header cần thiết: `Content-Type` và `x-goog-api-key`.
+- Không cần thay API Key chỉ vì lỗi CORS này. Sau khi cập nhật, tải lại trang/PWA để nhận `app.js` và Service Worker mới, rồi bấm **Kiểm tra kết nối**.
+- Nếu vẫn xuất hiện `Failed to fetch`, kiểm tra DevTools → Network xem request `OPTIONS` có bị mạng/trình duyệt/extension chặn hay không; khi đó cần phân biệt lỗi CORS còn lại với mất kết nối Internet hoặc DNS.

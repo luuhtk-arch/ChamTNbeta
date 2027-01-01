@@ -3461,7 +3461,7 @@ async function callGeminiInteractions(apiKey, requestBody) {
   try {
     const response = await fetch(GEMINI_API_URL, {
       method: 'POST', cache: 'no-store', signal: controller.signal,
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey, 'Api-Revision': '2026-05-20' },
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }, // Do not send Api-Revision: Gemini browser CORS preflight rejects this custom header.
       body: JSON.stringify(requestBody)
     });
 
