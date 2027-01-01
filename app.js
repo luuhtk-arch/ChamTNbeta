@@ -500,10 +500,11 @@ function updateHTKStabilityGate(result) {
     && Array.isArray(candidate?.corners) && candidate.corners.length === 4
     && (Number(result.matchedCornerCount) || 0) === 4
     && (Number(result.fiducialCount) || 0) >= (Number(result.minimumFiducials) || 5);
+  // Guide rectangles are visual alignment aids only. They no longer gate
+  // capture; the actual four-corner geometry and fiducial validation remain mandatory.
   const guideFit = geometryValid ? getGuideCornerContainment(candidate) : { count: 0, matches: [false, false, false, false] };
-  const guidePositionValid = guideFit.count >= 3;
 
-  if (!geometryValid || !guidePositionValid) {
+  if (!geometryValid) {
     cameraStabilitySamples.push({ valid: false, time: now, reason: result.reason || '' });
     if (cameraStabilitySamples.length > CAMERA_STABILITY_WINDOW) cameraStabilitySamples.shift();
     cameraStableReady = false;
@@ -513,9 +514,7 @@ function updateHTKStabilityGate(result) {
       resetHTKStability();
       autoLocked = false;
     }
-    const reason = !geometryValid
-      ? (result.reason || 'Đang tìm đủ 4 góc phiếu')
-      : `Mới có ${guideFit.count}/4 ô vuông góc nằm trong vùng căn chỉnh · cần ít nhất 3/4`;
+    const reason = result.reason || 'Đang nhận diện đủ 4 góc và mốc định vị của phiếu';
     return { ready: false, reason, guideFit };
   }
 
@@ -548,9 +547,9 @@ function updateHTKStabilityGate(result) {
     && span >= CAMERA_STABILITY_MIN_AGE_MS;
 
   if (cameraStableReady) {
-    return { ready: true, reason: `Phiếu ổn định · đủ 4/4 góc · ${guideFit.count}/4 ô vuông đúng vùng · ${validSamples.length}/3 lần kiểm tra đạt · sẵn sàng chụp`, guideFit };
+    return { ready: true, reason: `Phiếu ổn định · đã nhận đủ 4/4 góc và mốc định vị · ${validSamples.length}/3 lần kiểm tra đạt · sẵn sàng chụp`, guideFit };
   }
-  return { ready: false, reason: `Đã nhận đủ 4/4 góc · ${guideFit.count}/4 ô vuông đúng vùng · đang giữ ổn định (${validSamples.length}/3 lần kiểm tra)`, guideFit };
+  return { ready: false, reason: `Đã nhận đủ 4/4 góc và mốc định vị · đang giữ ổn định (${validSamples.length}/3 lần kiểm tra)`, guideFit };
 }
 
 function showWorkflowModal(id) {
@@ -873,7 +872,7 @@ function ensureKey(code) {
 function initWorker() {
   if (worker) return worker;
   try {
-    worker = new Worker('./scanner.worker.js?v=1.1.053');
+    worker = new Worker('./scanner.worker.js?v=1.1.054');
     worker.onmessage = (event) => {
       const { id, result, error, type, stage } = event.data || {};
       const pending = workerPending.get(id);
@@ -2446,7 +2445,7 @@ function updateQualityUI(result) {
   $('markerQuality').textContent = result.fiducialCount ? `${result.fiducialCount}/${expectedMarkers} mốc ngoài · ${result.formLabel || FORM_TYPES[result.formType] || FORM_TYPES[getActiveFormType()]}` : result.markerCount ? `${result.markerCount} ứng viên · ${FORM_TYPES[result.formType] || FORM_TYPES[getActiveFormType()]}` : `Chưa thấy mốc · ${FORM_TYPES[result.formType] || FORM_TYPES[getActiveFormType()]}`;
   $('sharpnessQuality').textContent = result.sharpness ? `${result.sharpness} · ảnh xem trước` : 'Chưa có';
   const matched = Number(result.matchedCornerCount ?? (result.selectedCandidate ? 4 : 0));
-  $('alignQuality').textContent = `${matched}/4 góc · ${guideFit.count}/4 ô trong vùng`;
+  $('alignQuality').textContent = `${matched}/4 góc thực tế · ${guideFit.count}/4 khung trùng (tham khảo)`;
   // Camera input remains in the native orientation supplied by the device.
 }
 
@@ -2733,11 +2732,8 @@ async function captureAndScan(fromAuto = false) {
   const finalQuality = await askWorker('captureQuality', qualityBitmap, {
     formType: getActiveFormType(), selectedCenter
   });
-  const finalGuideFit = getGuideCornerContainment(finalQuality.selectedCandidate);
-  if (!finalQuality.ok || finalGuideFit.count < 3) {
-    const finalReason = !finalQuality.ok
-      ? (finalQuality.reason || 'Ảnh chụp chưa đạt chất lượng')
-      : `Chỉ có ${finalGuideFit.count}/4 ô vuông góc nằm trong vùng căn chỉnh · cần ít nhất 3/4. Hãy đặt phiếu đúng khung.`;
+  if (!finalQuality.ok) {
+    const finalReason = finalQuality.reason || 'Ảnh chụp chưa đạt chất lượng';
     autoLocked = false;
     autoCaptureBlockedUntil = Date.now() + 1200;
     resetHTKStability();

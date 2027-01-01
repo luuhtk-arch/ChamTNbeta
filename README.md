@@ -1,16 +1,19 @@
-# Chấm TN V.1.1.053
+# Chấm TN V.1.1.054
 
-## V.1.1.053 – Tách nhận dạng SBD/mã đề khỏi bộ ngưỡng ô đáp án
+## V.1.1.054 – Bỏ điều kiện khung căn chỉnh khỏi cổng chụp; mở rộng khung hướng dẫn
 
-- Tạo bộ phân loại riêng cho vùng SBD và vùng mã đề, không dùng chung ngưỡng với các ô đáp án Phần I, II, III.
-- Với lưới SBD và mã đề kiểu cũ, dùng đánh giá tương phản theo từng cột (so với nền trung vị của 10 lựa chọn), kết hợp điểm tuyệt đối, độ chênh với nền, khoảng cách với lựa chọn thứ hai, diện tích và phân bố dấu chì.
-- Với BGD-HTK mẫu mới (lưới bong bóng trống), tiếp tục dùng bộ phân loại riêng phù hợp lưới trống nhưng tăng độ nhạy với nét chì 2B nhẹ.
-- Chỉ loại bỏ các hạt graphite gần mức nền, rất nhỏ và tập trung ở một vùng; không áp dụng bộ lọc bụi chì/đánh dấu vết tẩy đã siết cho vùng đáp án lên SBD/mã đề.
-- Tách thống kê chất lượng ảnh của SBD và mã đề; cảnh báo vùng nào chưa rõ sẽ ghi rõ vùng đó, không gộp chung thành một khu vực nhận dạng.
-- Có cấu hình ngưỡng riêng cho SBD và mã đề để tiếp tục hiệu chuẩn độc lập theo ảnh thực tế.
-- Giữ nguyên bộ phân loại ô đáp án và các ngưỡng giảm cảnh báo vàng của V.1.1.052. Phần III vẫn sử dụng `classifyDigitColumn` theo bộ ngưỡng cũ.
-- Giữ nguyên công thức tính điểm, tọa độ/hình học 3 mẫu phiếu, độ phân giải 1800/1400 px, camera, lưu trữ và thống kê Cloudflare.
+### Thay đổi
+- Bốn hình chữ nhật góc trên camera tăng khoảng 30% kích thước: 56×68 px thành 73×88 px.
+- Nét viền giảm 50%: 4 px thành 2 px trên desktop; trên màn hình nhỏ 3 px thành 1,5 px.
+- Giữ nguyên tâm của cả bốn hình chữ nhật đối với các mẫu BGD-TVL, BGD-HTK cũ và BGD-HTK mới.
+- Bốn hình chữ nhật chỉ còn là hướng dẫn căn phiếu; không còn chặn nút chụp khi các ô vuông góc chưa nằm trong khung.
+- Vẫn bắt buộc nhận diện đủ bốn góc thực tế, đủ số mốc định vị tối thiểu, hình học hợp lệ, ảnh đủ nét và phiếu ổn định trước khi chụp.
+- Kiểm tra lại hình học và độ nét trên ảnh chụp cuối vẫn được giữ nguyên.
 
-## Lưu ý kiểm chứng
+### Không thay đổi
+- Thuật toán nhận dạng SBD/mã đề và các ngưỡng phân loại đáp án.
+- Tọa độ, cấu trúc mẫu phiếu và công thức tính điểm.
+- Quy tắc xử lý vết tẩy, cảnh báo vàng, lưu kết quả, xuất file và thống kê.
 
-Các thay đổi được kiểm tra bằng kiểm thử tổng hợp đối với nét tô nhẹ, dấu rất mờ gần nền, hai lựa chọn gần nhau và chất lượng vùng SBD/mã đề tách biệt. Cần kiểm thử thực tế trên phiếu của từng loại mẫu để hiệu chuẩn cuối cùng; không khẳng định độ chính xác thực tế nếu chưa có ảnh gốc và SBD/mã đề chuẩn để đối chiếu.
+### Lưu ý
+Khung căn chỉnh không còn là điều kiện cho phép chụp. Tuy nhiên, nếu thiếu góc phiếu thực tế hoặc thiếu mốc định vị, app vẫn không cho chụp để tránh sai phối cảnh.
