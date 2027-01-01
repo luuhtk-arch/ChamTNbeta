@@ -1,4 +1,4 @@
-/* Gemini AI post-scan review UI — V.1.1.059. Presentation only. */
+/* Gemini AI post-scan review UI — V.1.1.060. Presentation only. */
 .gemini-settings-panel,
 .ai-review-panel {
   border: 1px solid rgba(92, 115, 149, .18);
@@ -61,3 +61,25 @@
 .gemini-identity-consent span { display:grid; gap:4px; }
 .gemini-identity-consent b { font-size:.88rem; }
 .gemini-identity-consent small { color:#64748b; font-size:.78rem; line-height:1.45; }
+
+
+/* Gemini API diagnostics — V.1.1.060 */
+.ai-review-error-details {
+  margin-top: 12px; border: 1px solid #fecaca; border-radius: 12px;
+  background: #fffafa; color: #7f1d1d; overflow: hidden;
+}
+.ai-review-error-details[hidden] { display: none !important; }
+.ai-review-error-details summary { padding: 11px 14px; cursor: pointer; font-weight: 750; color: #991b1b; }
+.ai-review-error-list { padding: 0 12px 12px; display: grid; gap: 8px; }
+.ai-error-groups { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 3px; }
+.ai-error-chip { display: inline-flex; padding: 4px 8px; border: 1px solid #fecaca; border-radius: 999px; background: #fff; color: #991b1b; font-size: .75rem; font-weight: 700; }
+.ai-error-row { padding: 10px 11px; border: 1px solid #fee2e2; border-radius: 9px; background: #fff; color: #334155; }
+.ai-error-row-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 6px; font-size: .82rem; }
+.ai-error-row-head span { color: #991b1b; font-size: .74rem; font-weight: 750; }
+.ai-error-row p { margin: 6px 0; color: #475569; font-size: .8rem; line-height: 1.45; overflow-wrap: anywhere; }
+.ai-error-row small { display: block; color: #64748b; font-size: .72rem; line-height: 1.45; overflow-wrap: anywhere; }
+.ai-error-retryable { color: #087a52; font-weight: 700; }
+.ai-error-permanent { color: #b45309; font-weight: 700; }
+.ai-error-help { margin: 3px 2px 0; color: #7c2d12; font-size: .78rem; line-height: 1.5; }
+
+.gemini-api-test-note { display:block; margin-top:6px; color:#64748b; font-size:.76rem; line-height:1.45; }

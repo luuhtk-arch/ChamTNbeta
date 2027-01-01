@@ -20,6 +20,8 @@ const GEMINI_IDENTITY_CONSENT_KEY = 'gemini_include_identity_crops_v1';
 const GEMINI_MODEL = 'gemini-3.8-flash';
 const GEMINI_API_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
 const AI_ACCEPT_CONFIDENCE = 0.94;
+const GEMINI_MAX_AUTO_RETRIES = 2;
+const GEMINI_REQUEST_TIMEOUT_MS = 45000;
 let aiReviewRunning = false;
 const FORM_TYPES = { 'BGD-HTK-NEW': 'Phiếu BGD-HTK (mẫu mới)', 'BGD-HTK': 'Phiếu BGD-HTK (mẫu cũ)', 'BGD-TVL': 'Phiếu BGD-TVL' };
 const isHTKFormType = value => String(value || '').startsWith('BGD-HTK');
@@ -3370,22 +3372,218 @@ function saveGeminiApiKey() {
   updateResultsUI();
 }
 
+class GeminiApiError extends Error {
+  constructor(message, info = {}) {
+    super(message);
+    this.name = 'GeminiApiError';
+    this.httpStatus = Number(info.httpStatus) || null;
+    this.apiStatus = String(info.apiStatus || '');
+    this.category = String(info.category || 'UNKNOWN');
+    this.retryable = !!info.retryable;
+    this.retryAfterMs = Number(info.retryAfterMs) || 0;
+    this.requestId = String(info.requestId || '');
+    this.details = String(info.details || '');
+    this.attempts = Number(info.attempts) || 1;
+  }
+}
+
+function parseRetryAfterMs(headers) {
+  if (!headers?.get) return 0;
+  const milliseconds = headers.get('retry-after-ms');
+  if (milliseconds != null && milliseconds !== '') {
+    const value = Number(milliseconds);
+    return Number.isFinite(value) && value >= 0 ? value : 0;
+  }
+  const raw = headers.get('retry-after') || '';
+  if (!raw) return 0;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const date = Date.parse(raw);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 0;
+}
+
+function getGeminiRequestId(headers) {
+  if (!headers?.get) return '';
+  return headers.get('x-goog-request-id') || headers.get('x-request-id') || headers.get('x-goog-trace-id') || '';
+}
+
+function classifyGeminiHttpError(status) {
+  if (status === 400) return { category: 'REQUEST_INVALID', retryable: false, label: 'Yêu cầu không hợp lệ (400)' };
+  if (status === 401) return { category: 'API_KEY_INVALID', retryable: false, label: 'API Key không hợp lệ hoặc hết hiệu lực (401)' };
+  if (status === 403) return { category: 'PERMISSION_DENIED', retryable: false, label: 'Không có quyền truy cập (403)' };
+  if (status === 404) return { category: 'MODEL_OR_ENDPOINT', retryable: false, label: 'Không tìm thấy mô hình/đường dẫn (404)' };
+  if (status === 408) return { category: 'TIMEOUT', retryable: true, label: 'Máy chủ hết thời gian chờ (408)' };
+  if (status === 429) return { category: 'RATE_LIMIT_OR_QUOTA', retryable: true, label: 'Vượt giới hạn tốc độ hoặc hạn mức (429)' };
+  if ([500, 502, 503, 504].includes(status)) return { category: 'SERVER_ERROR', retryable: true, label: `Gemini tạm thời gặp lỗi máy chủ (${status})` };
+  return { category: 'HTTP_ERROR', retryable: status >= 500, label: `Lỗi HTTP ${status}` };
+}
+
+function makeGeminiHttpError(response, payload) {
+  const status = response?.status || 0;
+  const classification = classifyGeminiHttpError(status);
+  const apiError = payload?.error || {};
+  const apiStatus = String(apiError.status || apiError.code || '');
+  const rawMessage = typeof apiError.message === 'string' ? apiError.message
+    : (typeof payload?.message === 'string' ? payload.message : 'Không có thông báo chi tiết từ máy chủ.');
+  const requestId = getGeminiRequestId(response?.headers);
+  const retryAfterMs = parseRetryAfterMs(response?.headers);
+  const detail = `${classification.label}${apiStatus ? ` · ${apiStatus}` : ''}: ${rawMessage}`;
+  return new GeminiApiError(detail, {
+    httpStatus: status, apiStatus, category: classification.category,
+    retryable: classification.retryable, retryAfterMs, requestId,
+    details: Array.isArray(apiError.details) ? JSON.stringify(apiError.details).slice(0, 500) : ''
+  });
+}
+
+function makeGeminiNetworkError(error) {
+  if (error instanceof GeminiApiError) return error;
+  if (error?.name === 'AbortError') {
+    return new GeminiApiError(`Hết thời gian chờ ${Math.round(GEMINI_REQUEST_TIMEOUT_MS / 1000)} giây.`, { category: 'TIMEOUT', retryable: true });
+  }
+  const message = String(error?.message || error || 'Không xác định').slice(0, 420);
+  return new GeminiApiError(`Không kết nối được Gemini (mạng/CORS): ${message}`, { category: 'NETWORK_OR_CORS', retryable: true });
+}
+
+function getGeminiOutputText(payload) {
+  if (typeof payload?.output_text === 'string' && payload.output_text.trim()) return payload.output_text.trim();
+  if (Array.isArray(payload?.steps)) {
+    return payload.steps.filter(step => step?.type === 'model_output')
+      .flatMap(step => Array.isArray(step.content) ? step.content : [])
+      .filter(part => part?.type === 'text' && typeof part.text === 'string')
+      .map(part => part.text).join('\n').trim();
+  }
+  return '';
+}
+
+async function callGeminiInteractions(apiKey, requestBody) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), GEMINI_REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(GEMINI_API_URL, {
+      method: 'POST', cache: 'no-store', signal: controller.signal,
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey, 'Api-Revision': '2026-05-20' },
+      body: JSON.stringify(requestBody)
+    });
+
+    let responseText = '';
+    try { responseText = await response.text(); }
+    catch (error) { throw makeGeminiNetworkError(error); }
+    let payload = {};
+    if (responseText) {
+      try { payload = JSON.parse(responseText); }
+      catch (_) {
+        if (!response.ok) payload = { error: { message: responseText.slice(0, 500) } };
+        else throw new GeminiApiError('Gemini trả HTTP thành công nhưng nội dung phản hồi không phải JSON hợp lệ.', {
+          httpStatus: response.status, category: 'INVALID_RESPONSE', retryable: false, requestId: getGeminiRequestId(response.headers)
+        });
+      }
+    }
+    if (!response.ok) throw makeGeminiHttpError(response, payload);
+    if (payload?.status === 'failed') {
+      const failures = Array.isArray(payload.errors) ? payload.errors.map(error => error?.message || error?.code || '').filter(Boolean).join('; ') : '';
+      throw new GeminiApiError(`Gemini báo tác vụ thất bại${failures ? `: ${failures}` : '.'}`, {
+        category: 'MODEL_EXECUTION_FAILED', retryable: false, requestId: getGeminiRequestId(response.headers)
+      });
+    }
+    if (payload?.status === 'incomplete') {
+      throw new GeminiApiError('Gemini trả kết quả chưa hoàn tất; không áp dụng kết quả này.', {
+        category: 'INCOMPLETE_RESPONSE', retryable: false, requestId: getGeminiRequestId(response.headers)
+      });
+    }
+    return payload;
+  } catch (error) {
+    if (error instanceof GeminiApiError) throw error;
+    throw makeGeminiNetworkError(error);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+function serializeGeminiError(error) {
+  const normalized = error instanceof GeminiApiError ? error : makeGeminiNetworkError(error);
+  return {
+    category: normalized.category || 'UNKNOWN',
+    httpStatus: normalized.httpStatus || null,
+    apiStatus: normalized.apiStatus || '',
+    message: String(normalized.message || 'Lỗi không xác định').slice(0, 500),
+    retryable: !!normalized.retryable,
+    requestId: normalized.requestId || '',
+    details: normalized.details || '',
+    retryAfterMs: normalized.retryAfterMs || 0,
+    attempts: normalized.attempts || 1,
+    occurredAt: new Date().toISOString()
+  };
+}
+
+function geminiErrorCategoryLabel(category) {
+  return ({
+    REQUEST_INVALID: 'Sai cấu trúc yêu cầu', API_KEY_INVALID: 'API Key không hợp lệ',
+    PERMISSION_DENIED: 'Không có quyền/API chưa bật', MODEL_OR_ENDPOINT: 'Sai mô hình hoặc endpoint',
+    TIMEOUT: 'Hết thời gian chờ', RATE_LIMIT_OR_QUOTA: 'Vượt hạn mức/tốc độ', SERVER_ERROR: 'Lỗi máy chủ tạm thời',
+    NETWORK_OR_CORS: 'Mạng hoặc CORS', INVALID_RESPONSE: 'Phản hồi không hợp lệ',
+    MODEL_EXECUTION_FAILED: 'Mô hình thực thi thất bại', INCOMPLETE_RESPONSE: 'Phản hồi chưa hoàn tất',
+    CROP_ERROR: 'Lỗi tạo ảnh crop', HTTP_ERROR: 'Lỗi HTTP', LEGACY_ERROR: 'Lỗi từ phiên bản trước', UNKNOWN: 'Lỗi chưa phân loại'
+  })[category] || category || 'Lỗi chưa phân loại';
+}
+
+function geminiRetryDelayMs(error, retryIndex) {
+  const exponential = Math.min(12000, 1000 * (2 ** retryIndex));
+  const jittered = Math.round(exponential * (0.8 + Math.random() * 0.4));
+  // Respect Retry-After when it is reasonable; a request asking for more than
+  // 30 seconds is left for an explicit user retry rather than blocking the UI.
+  if (error?.retryAfterMs > 0) return error.retryAfterMs <= 30000 ? Math.max(jittered, error.retryAfterMs) : 0;
+  return jittered;
+}
+
+function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+
+async function requestGeminiDecisionWithRetry(apiKey, item, cropBlob, onRetry = null) {
+  let retryCount = 0;
+  while (true) {
+    try {
+      const decision = await requestGeminiDecision(apiKey, item, cropBlob);
+      return { decision, retryCount };
+    } catch (rawError) {
+      const error = makeGeminiNetworkError(rawError);
+      error.attempts = retryCount + 1;
+      if (!error.retryable || retryCount >= GEMINI_MAX_AUTO_RETRIES) throw error;
+      const delay = geminiRetryDelayMs(error, retryCount);
+      if (!delay) {
+        error.message += ' Máy chủ yêu cầu chờ lâu hơn giới hạn tự thử lại; hãy thử lại thủ công sau.';
+        error.retryable = true;
+        throw error;
+      }
+      retryCount++;
+      if (typeof onRetry === 'function') onRetry({ retryCount, delay, error });
+      await sleep(delay);
+    }
+  }
+}
+
 async function testGeminiApiKey() {
   const key = String($('geminiApiKeyInput')?.value || getGeminiApiKey()).trim();
   if (!key) { toast('Hãy nhập Gemini API Key trước.'); return; }
   const button = $('testGeminiKeyBtn');
-  if (button) { button.disabled = true; button.textContent = 'Đang kiểm tra…'; }
+  if (button) { button.disabled = true; button.textContent = 'Đang kiểm tra API…'; }
   try {
-    const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}`, {
-      method: 'GET', headers: { 'x-goog-api-key': key }
+    const schema = { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] };
+    const payload = await callGeminiInteractions(key, {
+      model: GEMINI_MODEL,
+      store: false,
+      input: 'Chỉ trả về JSON theo schema với ok=true.',
+      generation_config: { thinking_level: 'low' },
+      response_format: { type: 'text', mime_type: 'application/json', schema }
     });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body?.error?.message || `HTTP ${response.status}`);
-    updateGeminiKeyStatus(`Kết nối Gemini thành công · ${GEMINI_MODEL}.`);
-    toast('Kết nối Gemini thành công.');
+    const output = getGeminiOutputText(payload);
+    let parsed;
+    try { parsed = JSON.parse(output); } catch (_) { throw new GeminiApiError('Yêu cầu kiểm tra đã chạy nhưng Gemini không trả JSON hợp lệ.', { category: 'INVALID_RESPONSE', retryable: false }); }
+    if (parsed?.ok !== true) throw new GeminiApiError('Gemini phản hồi nhưng không xác nhận được bài kiểm tra kết nối.', { category: 'INVALID_RESPONSE', retryable: false });
+    updateGeminiKeyStatus(`Kết nối Interactions API thành công · ${GEMINI_MODEL}.`);
+    toast(`Kết nối Gemini thành công · ${GEMINI_MODEL}.`);
   } catch (error) {
-    updateGeminiKeyStatus(`Kiểm tra thất bại: ${error.message}`);
-    toast(`Không kết nối được Gemini: ${error.message}`, 6000);
+    const info = serializeGeminiError(error);
+    updateGeminiKeyStatus(`Kiểm tra thất bại · ${geminiErrorCategoryLabel(info.category)}${info.httpStatus ? ` · HTTP ${info.httpStatus}` : ''}: ${info.message}`);
+    toast(`Không kết nối được Gemini: ${info.message}`, 8000);
   } finally {
     if (button) { button.disabled = false; button.textContent = 'Kiểm tra kết nối'; }
   }
@@ -3428,11 +3626,11 @@ function updateAiReviewPanel() {
       ? `Không có câu/ô nghi ngờ trong ${scoped.length} phiếu. Đã đủ điều kiện xuất bảng điểm chính thức.`
       : `Không có câu/ô cần AI, nhưng vẫn còn phiếu chưa đủ điều kiện xuất chính thức (điểm, SBD/mã đề hoặc đáp án).`;
     else if (aiReviewRunning) label.textContent = `Đang kiểm tra AI · đã xử lý ${summary.accepted + summary.unresolved}/${summary.total} trường hợp · thay đổi ${summary.changed}.`;
-    else label.textContent = `Có ${summary.total} vùng cần kiểm tra · ${summary.missingMarks} vùng có thể bị bỏ sót dấu tô · ${summary.identity} cột SBD/mã đề${summary.identity && !isGeminiIdentityCropEnabled() ? ' (đang tắt gửi định danh trong Cài đặt)' : ''} · đã xử lý ${summary.accepted}/${summary.total} · AI thay đổi ${summary.changed} · còn rà soát ${summary.pending + summary.unresolved}.`;
+    else label.textContent = `Có ${summary.total} vùng cần kiểm tra · ${summary.missingMarks} vùng có thể bị bỏ sót dấu tô · ${summary.identity} cột SBD/mã đề${summary.identity && !isGeminiIdentityCropEnabled() ? ' (đang tắt gửi định danh trong Cài đặt)' : ''} · đã xử lý ${summary.accepted}/${summary.total} · AI thay đổi ${summary.changed} · còn rà soát ${summary.pending + summary.unresolved} (${summary.errors} lỗi gọi API/ảnh).`;
   }
   if (btn) {
     btn.disabled = aiReviewRunning || !scoped.length || !summary.pending && !summary.errors;
-    btn.textContent = aiReviewRunning ? 'Đang kiểm tra bằng AI…' : (summary.total ? `✦ Kiểm tra lại bằng AI (${summary.pending + summary.errors} còn lại)` : '✦ Kiểm tra lại bằng AI');
+    btn.textContent = aiReviewRunning ? 'Đang kiểm tra bằng AI…' : (summary.errors && !summary.pending ? `↻ Thử lại ${summary.errors} lỗi` : (summary.total ? `✦ Kiểm tra lại bằng AI (${summary.pending + summary.errors} còn lại)` : '✦ Kiểm tra lại bằng AI'));
     btn.title = !keyReady ? 'Cần nhập Gemini API Key trong Cài đặt trước.' : 'Chỉ gửi ảnh crop của các câu/ô nghi ngờ.';
     btn.disabled = btn.disabled || !keyReady;
   }
@@ -3446,6 +3644,64 @@ function updateAiReviewPanel() {
   }
   const progress = $('aiReviewProgress');
   if (progress) progress.hidden = !aiReviewRunning;
+  renderAiReviewErrors(scoped);
+}
+
+function aiCaseShortLabel(record, item) {
+  const student = record.sbd ? `SBD ${record.sbd}` : (record.filename ? String(record.filename).slice(0, 32) : 'Phiếu chưa có SBD');
+  const location = item.part === 'p1' ? `Phần I câu ${item.questionNumber}`
+    : item.part === 'p2' ? `Phần II câu ${item.questionNumber}${item.subLabel || ''}`
+      : item.part === 'p3' ? `Phần III câu ${item.questionNumber}, cột ${item.columnNumber}`
+        : item.part === 'identitySbd' ? `SBD cột ${item.columnNumber}` : `Mã đề cột ${item.columnNumber}`;
+  return `${student} · ${location}`;
+}
+
+function getStoredAiErrorInfo(item) {
+  if (item?.errorInfo && typeof item.errorInfo === 'object') return item.errorInfo;
+  const message = String(item?.reason || 'Lỗi từ phiên bản trước, chưa có mã chẩn đoán.').slice(0, 500);
+  const statusMatch = message.match(/HTTP\s+(400|401|403|404|408|429|500|502|503|504)/i);
+  if (statusMatch) {
+    const status = Number(statusMatch[1]);
+    const classification = classifyGeminiHttpError(status);
+    return { category: classification.category, httpStatus: status, message, retryable: classification.retryable, attempts: 1, requestId: '' };
+  }
+  if (/crop|ảnh đã căn chỉnh|tọa độ/i.test(message)) return { category: 'CROP_ERROR', httpStatus: null, message, retryable: false, attempts: 1, requestId: '' };
+  return { category: 'LEGACY_ERROR', httpStatus: null, message, retryable: false, attempts: 1, requestId: '' };
+}
+
+function renderAiReviewErrors(sourceRecords) {
+  const details = $('aiReviewErrorDetails');
+  const title = $('aiReviewErrorSummary');
+  const list = $('aiReviewErrorList');
+  if (!details || !title || !list) return;
+  const failures = [];
+  for (const record of sourceRecords) {
+    for (const item of getAiReviewCasesForRecord(record)) {
+      if (item.reviewStatus === 'ERROR') failures.push({ record, item, info: getStoredAiErrorInfo(item) });
+    }
+  }
+  details.hidden = failures.length === 0;
+  title.textContent = `Chi tiết ${failures.length} trường hợp lỗi`;
+  if (!failures.length) { list.innerHTML = ''; return; }
+  const grouped = new Map();
+  for (const failure of failures) {
+    const key = `${failure.info.category || 'UNKNOWN'}|${failure.info.httpStatus || ''}`;
+    grouped.set(key, (grouped.get(key) || 0) + 1);
+  }
+  const groupsHtml = [...grouped.entries()].map(([key, count]) => {
+    const [category, status] = key.split('|');
+    return `<span class="ai-error-chip">${escapeHtml(geminiErrorCategoryLabel(category))}${status ? ` · HTTP ${escapeHtml(status)}` : ''}: ${count}</span>`;
+  }).join('');
+  const rowsHtml = failures.slice(0, 60).map(({ record, item, info }) => {
+    const label = aiCaseShortLabel(record, item);
+    const requestId = info.requestId ? `<small>Mã yêu cầu: ${escapeHtml(info.requestId)}</small>` : '';
+    const retry = info.retryable ? '<span class="ai-error-retryable">Có thể thử lại</span>' : '<span class="ai-error-permanent">Cần sửa nguyên nhân trước khi thử lại</span>';
+    const attempt = info.attempts > 1 ? ` · ${info.attempts} lần gọi` : '';
+    const retryAfter = info.retryAfterMs > 0 ? ` · Retry-After ${(info.retryAfterMs / 1000).toFixed(1)} giây` : '';
+    const detailsText = info.details ? `<small>Chi tiết máy chủ: ${escapeHtml(info.details)}</small>` : '';
+    return `<div class="ai-error-row"><div class="ai-error-row-head"><b>${escapeHtml(label)}</b><span>${escapeHtml(info.httpStatus ? `HTTP ${info.httpStatus}` : geminiErrorCategoryLabel(info.category))}</span></div><p>${escapeHtml(info.message || item.reason || 'Lỗi chưa có mô tả.')}</p><small>${escapeHtml(geminiErrorCategoryLabel(info.category))}${attempt}${retryAfter} · ${retry}</small>${detailsText}${requestId}</div>`;
+  }).join('');
+  list.innerHTML = `<div class="ai-error-groups">${groupsHtml}</div>${rowsHtml}${failures.length > 60 ? `<small>Chỉ hiển thị 60/${failures.length} lỗi đầu tiên.</small>` : ''}<p class="ai-error-help">Nút “Thử lại” chỉ xử lý các mục còn PENDING hoặc ERROR. Lỗi 400/401/403/404 không tự gửi lại; hãy sửa cấu trúc yêu cầu, API Key hoặc quyền truy cập rồi bấm nút thử lại.</p>`;
 }
 
 function aiCaseCurrentValue(record, item) {
@@ -3539,46 +3795,27 @@ async function requestGeminiDecision(apiKey, item, cropBlob) {
     },
     required: ['decision','selected','confidence','reason']
   };
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 45000);
-  let response;
-  try {
-    response = await fetch(GEMINI_API_URL, {
-      method: 'POST', cache: 'no-store', signal: controller.signal,
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey, 'Api-Revision': '2026-05-20' },
-      body: JSON.stringify({
-        model: GEMINI_MODEL,
-        store: false,
-        input: [
-          { type: 'text', text: aiCasePrompt(item) },
-          { type: 'image', data: base64, mime_type: 'image/jpeg' }
-        ],
-        generation_config: { thinking_level: 'low', max_output_tokens: 256 },
-        response_format: [{ type: 'text', mime_type: 'application/json', schema }]
-      })
-    });
-  } catch (error) {
-    if (error?.name === 'AbortError') throw new Error('Gemini phản hồi quá thời gian 45 giây; có thể thử lại.');
-    throw error;
-  } finally {
-    clearTimeout(timeoutId);
-  }
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(payload?.error?.message || `Gemini HTTP ${response.status}`);
-  let outputText = typeof payload?.output_text === 'string' ? payload.output_text : '';
-  if (!outputText && Array.isArray(payload?.steps)) {
-    // The REST Interactions API returns the final answer in model_output steps.
-    // Do not concatenate user_input or thought steps into the JSON payload.
-    outputText = payload.steps.filter(step => step?.type === 'model_output')
-      .flatMap(step => Array.isArray(step.content) ? step.content : [])
-      .filter(part => part?.type === 'text' && typeof part.text === 'string')
-      .map(part => part.text).join('\n');
-  }
-  if (!outputText) throw new Error('Gemini không trả về nội dung JSON.');
+  const payload = await callGeminiInteractions(apiKey, {
+    model: GEMINI_MODEL,
+    store: false,
+    input: [
+      { type: 'text', text: aiCasePrompt(item) },
+      { type: 'image', data: base64, mime_type: 'image/jpeg' }
+    ],
+    generation_config: { thinking_level: 'low' },
+    // Public Gemini API v1beta Interactions expects one TextResponseFormat object,
+    // not the array used by the Vertex/Cloud documentation variant.
+    response_format: { type: 'text', mime_type: 'application/json', schema }
+  });
+  const outputText = getGeminiOutputText(payload);
+  if (!outputText) throw new GeminiApiError('Gemini không trả về nội dung JSON.', {
+    category: 'INVALID_RESPONSE', retryable: false
+  });
   let parsed;
   try { parsed = JSON.parse(outputText); }
-  catch (_) { throw new Error('Không đọc được JSON từ Gemini.'); }
-  return normalizeAiDecision(parsed, item);
+  catch (_) { throw new GeminiApiError('Không đọc được JSON từ Gemini.', { category: 'INVALID_RESPONSE', retryable: false }); }
+  try { return normalizeAiDecision(parsed, item); }
+  catch (error) { throw new GeminiApiError(error.message || 'Gemini trả cấu trúc kết quả không hợp lệ.', { category: 'INVALID_RESPONSE', retryable: false }); }
 }
 
 function p3TokensToAnswer(tokens) {
@@ -3691,7 +3928,11 @@ async function runAiRecheck() {
     for (const item of getAiReviewCasesForRecord(record)) {
       const isIdentity = item.part === 'identitySbd' || item.part === 'identityCode';
       if (isIdentity && !isGeminiIdentityCropEnabled()) continue;
-      if (['PENDING','ERROR'].includes(item.reviewStatus)) work.push({ record, item });
+      if (['PENDING','ERROR'].includes(item.reviewStatus)) {
+        item.retryState = null;
+        item.lastErrorInfo = null;
+        work.push({ record, item });
+      }
     }
     if (!getAiReviewCasesForRecord(record).length) record.aiReview = record.aiReview || { status: 'not-needed', cases: [] };
   }
@@ -3714,7 +3955,12 @@ async function runAiRecheck() {
       const image = await getImage(record.id);
       if (!image?.warped) throw new Error('Không còn ảnh đã căn chỉnh trong bộ nhớ để crop.');
       const crop = await cropAiReviewBlob(image.warped, item.rect);
-      return { task, decision: await requestGeminiDecision(apiKey, item, crop) };
+      const result = await requestGeminiDecisionWithRetry(apiKey, item, crop, retry => {
+        item.retryState = { retryCount: retry.retryCount, nextDelayMs: retry.delay, lastError: serializeGeminiError(retry.error) };
+        const progressText = $('aiReviewProgress');
+        if (progressText) progressText.textContent = `Đang thử lại yêu cầu Gemini lần ${retry.retryCount}/${GEMINI_MAX_AUTO_RETRIES} sau ${(retry.delay / 1000).toFixed(1)} giây…`;
+      });
+      return { task, decision: result.decision, retryCount: result.retryCount };
     } catch (error) {
       return { task, error };
     }
@@ -3726,9 +3972,19 @@ async function runAiRecheck() {
         const result = await processOne(task);
         const { record, item } = task;
         if (result.error) {
-          item.reviewStatus = 'ERROR'; item.reason = String(result.error.message || result.error).slice(0, 220);
-          if (/crop|ảnh đã căn chỉnh|tọa độ/i.test(item.reason)) cropErrors++; else apiErrors++;
+          const isCropError = /crop|ảnh đã căn chỉnh|tọa độ/i.test(String(result.error.message || result.error));
+          const info = isCropError
+            ? { category: 'CROP_ERROR', httpStatus: null, apiStatus: '', message: String(result.error.message || result.error).slice(0, 500), retryable: false, requestId: '', retryAfterMs: 0, attempts: 1, occurredAt: new Date().toISOString() }
+            : serializeGeminiError(result.error);
+          item.reviewStatus = 'ERROR'; item.errorInfo = info; item.reason = info.message;
+          if (isCropError) cropErrors++; else apiErrors++;
+          item.lastAttemptAt = info.occurredAt;
         } else {
+          item.errorInfo = null;
+          item.lastErrorInfo = item.retryState?.lastError || null;
+          item.retryCount = (Number(item.retryCount) || 0) + (Number(result.retryCount) || 0);
+          item.retryState = null;
+          item.lastAttemptAt = new Date().toISOString();
           const changed = applyAiDecisionToRecord(record, item, result.decision);
           if (changed) changedRecords.add(record);
         }
@@ -3755,7 +4011,7 @@ async function runAiRecheck() {
     }
     saveState(); updateResultsUI();
     const summary = getAiReviewSummary(scoped);
-    toast(`AI hoàn tất: ${summary.accepted}/${summary.total} trường hợp đã xác nhận · thay đổi ${summary.changed} câu · còn ${summary.pending + summary.unresolved} trường hợp cần rà soát.${cropErrors || apiErrors ? ` Lỗi ảnh: ${cropErrors}, lỗi API: ${apiErrors}.` : ''}`, 7000);
+    toast(`AI hoàn tất: ${summary.accepted}/${summary.total} trường hợp đã xác nhận · thay đổi ${summary.changed} câu · còn ${summary.pending + summary.unresolved} trường hợp cần rà soát.${cropErrors || apiErrors ? ` Lỗi ảnh: ${cropErrors}, lỗi API: ${apiErrors}. Mở “Chi tiết lỗi Gemini” để xem mã lỗi và nguyên nhân.` : ''}`, 8500);
   } catch (error) {
     console.error('AI review:', error);
     toast(`Không hoàn tất được kiểm tra AI: ${error.message}`, 6500);

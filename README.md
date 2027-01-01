@@ -1,4 +1,4 @@
-# Chấm TN V.1.1.059
+# Chấm TN V.1.1.060
 
 ## Mở rộng AI hậu kiểm sau khi OpenCV chấm xong
 
@@ -40,6 +40,14 @@
 
 File có sheet **Bảng điểm chính thức**, **Nhật ký AI** và **Thông tin**. Cột Ghi chú AI ghi rõ bài/câu/cột có đáp án thay đổi do AI hoặc giáo viên. Nhật ký lưu đáp án OpenCV ban đầu, giá trị AI/giáo viên chốt, độ tin cậy, quyết định, lý do và thời điểm.
 
+## Sửa lỗi Gemini API ở V.1.1.060
+
+- Sửa `response_format` theo public Gemini API Interactions `v1beta`: dùng một object `{type, mime_type, schema}` thay vì array.
+- Nút kiểm tra kết nối gửi một yêu cầu Interactions JSON nhỏ, không chỉ kiểm tra metadata mô hình.
+- Khi lỗi, mục Kết quả hiển thị chi tiết theo từng vùng: nhóm lỗi, mã HTTP, thông điệp Google, request ID (nếu có) và trạng thái có thể thử lại.
+- Tự thử lại tối đa 2 lần bổ sung chỉ với lỗi mạng/timeout/408/429/5xx, dùng exponential backoff + jitter và tôn trọng Retry-After trong giới hạn 30 giây.
+- Lỗi 400/401/403/404 không tự thử lại; sau khi sửa cấu hình/API Key/quyền, giáo viên có thể bấm nút để gửi lại các mục ERROR. Mục đã ACCEPTED không bị gửi lại.
+
 ## Những phần giữ nguyên
 
 - Công thức và hàm tính điểm `scoreRecord()`.
@@ -52,7 +60,7 @@ File có sheet **Bảng điểm chính thức**, **Nhật ký AI** và **Thông 
 ## Triển khai
 
 1. Sao lưu website hiện tại.
-2. Giải nén và tải toàn bộ nội dung V.1.1.059 lên hosting tĩnh.
+2. Giải nén và tải toàn bộ nội dung V.1.1.060 lên hosting tĩnh.
 3. Nếu đã cấu hình Cloudflare thống kê, giữ endpoint thật trong `usage-stats-config.js`; gói phát hành để trống endpoint mặc định.
 4. Mở lại PWA để nhận cache mới.
 5. Thử AI trên một nhóm phiếu thực tế, đối chiếu với giáo viên trước khi xuất điểm chính thức.
