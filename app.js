@@ -16,6 +16,7 @@ const PRESETS = {
 const STORE_KEY = 'omr_teacher_app_v1';
 const SCAN_SBD_PREF_KEY = 'cham_tn_scan_sbd_required_v1';
 const GEMINI_API_KEY_STORAGE_KEY = 'gemini_api_key';
+const GEMINI_IDENTITY_CONSENT_KEY = 'gemini_include_identity_crops_v1';
 const GEMINI_MODEL = 'gemini-3.8-flash';
 const GEMINI_API_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
 const AI_ACCEPT_CONFIDENCE = 0.94;
@@ -1795,8 +1796,15 @@ function applyIdentityReviewStatus(record, warnings, _sessionRoster, codeProblem
   record.reviewReason = reasons[0] || '';
 }
 
+function recordHasPendingIdentityAi(record) {
+  return getAiReviewCasesForRecord(record).some(item => ['identitySbd','identityCode'].includes(item.part)
+    && !['ACCEPTED','MANUAL'].includes(item.reviewStatus));
+}
+
 function reviewStatusLabel(record) {
   const labels = { 'wrong-code': 'Sai mã đề' };
+  if (recordHasPendingIdentityAi(record)) return 'Chờ AI kiểm tra SBD/mã đề';
+  if (getAiReviewCasesForRecord(record).some(item => !['ACCEPTED','MANUAL'].includes(item.reviewStatus))) return 'Chờ AI kiểm tra';
   const reasons = Array.isArray(record.reviewReasons) && record.reviewReasons.length
     ? record.reviewReasons : (record.reviewReason ? [record.reviewReason] : []);
   return reasons.map(reason => labels[reason]).filter(Boolean).join(' · ') || (record.score == null ? 'Chưa tính' : 'Đã chấm');
@@ -2085,14 +2093,19 @@ function getScanRefusalMessage(scan, answerKeyMap, exceptionMap, readSbd = true)
   }
   const answers = scan.answers || {};
   const states = answers.idStates || {};
+  const aiCases = Array.isArray(answers.aiReviewCases) ? answers.aiReviewCases : [];
+  const hasSbdAiCase = aiCases.some(item => item.part === 'identitySbd');
+  const hasCodeAiCase = aiCases.some(item => item.part === 'identityCode');
   const codeReadable = isReadableIdentityDigits(answers.examCode, 4, states.code || []);
   const sbdReadable = !readSbd || isReadableIdentityDigits(answers.sbd, 8, states.sbd || []);
   const issues = [];
 
-  if (readSbd && !sbdReadable) issues.push('Chưa quét được SBD');
-  if (!codeReadable) {
+  // Missing identity digits may be stored provisionally for AI-only recovery.
+  // Such records remain blocked from official export until identity is complete.
+  if (readSbd && !sbdReadable && !hasSbdAiCase) issues.push('Chưa quét được SBD');
+  if (!codeReadable && !hasCodeAiCase) {
     issues.push('Chưa quét được Mã đề');
-  } else {
+  } else if (codeReadable) {
     const code = normalizeCode(answers.examCode);
     const key = answerKeyMap && Object.prototype.hasOwnProperty.call(answerKeyMap, code) ? answerKeyMap[code] : null;
     if (!key) issues.push(`Mã đề ${code} không có trong đáp án của phiên này`);
@@ -2255,7 +2268,7 @@ async function processPhoto(bitmap, originalBlob, filename, options = {}) {
       if (options.cameraCapture) {
         showCameraResultBanner(earlyRecord, { holdUntilFinalized: true });
         $('qualityStatus').classList.add('good');
-        $('qualityStatus').innerHTML = '<span class="status-dot"></span><span>Đã đọc và tính điểm · đang hoàn thiện ảnh…</span>';
+        $('qualityStatus').innerHTML = `<span class="status-dot"></span><span>${recordHasPendingIdentityAi(earlyRecord) ? 'Đã lưu phiếu chờ AI đọc lại SBD/mã đề · đang hoàn thiện ảnh…' : 'Đã đọc và tính điểm · đang hoàn thiện ảnh…'}</span>`;
         pointWasShown = true;
         pointPresentedAt = performance.now();
         playBeep();
@@ -2319,9 +2332,10 @@ async function processPhoto(bitmap, originalBlob, filename, options = {}) {
       imageStoreFailed: !!imageStoreError
     });
     $('qualityStatus').classList.add('good');
-    $('qualityStatus').innerHTML = '<span class="status-dot"></span><span>Đã chấm xong</span>';
+    $('qualityStatus').innerHTML = `<span class="status-dot"></span><span>${recordHasPendingIdentityAi(record) ? 'Đã lưu phiếu chờ AI kiểm tra SBD/mã đề' : 'Đã chấm xong'}</span>`;
     showCameraResultBanner(record);
-    if (imageStoreError) toast('Đã tính điểm nhưng không lưu được ảnh. Hãy kiểm tra dung lượng bộ nhớ trình duyệt.', 5200);
+    if (imageStoreError) toast('Đã đọc/chấm phiếu nhưng không lưu được ảnh. Hãy kiểm tra dung lượng bộ nhớ trình duyệt.', 5200);
+    else if (recordHasPendingIdentityAi(record)) toast(`Đã lưu phiếu ${record.sbd || 'chưa rõ SBD'} ở trạng thái chờ AI đọc SBD/mã đề. Chưa đủ điều kiện xuất chính thức.`, 6200);
     else toast(record.score == null ? (record.needsReview ? `Đã lưu ảnh ${filename || ''}; kiểm tra thông tin phiếu.` : `Đã lưu ảnh ${filename || ''}; chưa đủ dữ liệu để tính điểm.`) : `Đã chấm ${record.sbd || 'chưa rõ SBD'} · ${record.score.toFixed(2)} điểm${record.needsReview ? ` · ${reviewStatusLabel(record)}` : ''}.`);
     return record;
   } catch (err) {
@@ -3084,7 +3098,8 @@ function updateResultsUI() {
     || normalizeText(r.subject || '').includes(search)
     || normalizeText(sessionName(r.sessionId)).includes(search));
   $('resultsBody').innerHTML = filtered.length ? filtered.map((r) => {
-    const state = r.needsReview ? 'bad' : r.score == null ? 'pending' : 'ok';
+    const aiPending = getAiReviewCasesForRecord(r).some(item => !['ACCEPTED','MANUAL'].includes(item.reviewStatus));
+    const state = r.needsReview || aiPending ? 'bad' : r.score == null ? 'pending' : 'ok';
     const label = reviewStatusLabel(r);
     const scoreText = Number.isFinite(Number(r.score)) && r.score != null
       ? Number(r.score).toFixed(2)
@@ -3108,7 +3123,7 @@ function updateResultsUI() {
   $('sumTotal').textContent = scoped.length;
   $('sumAverage').textContent = avg == null ? '—' : avg.toFixed(2);
   $('sumPass').textContent = scored.filter(r => r.score >= Number(r.maxScore || 10) / 2).length;
-  $('sumReview').textContent = scoped.filter(r => r.needsReview).length;
+  $('sumReview').textContent = scoped.filter(r => r.needsReview || getAiReviewCasesForRecord(r).some(item => !['ACCEPTED','MANUAL'].includes(item.reviewStatus))).length;
   $('resultCountTag').textContent = `${scoped.length} phiếu`;
   $('tableFootText').textContent = `Hiển thị ${filtered.length}/${scoped.length} phiếu · Tổng lưu trữ: ${records.length}.`;
   updateScanCounters();
@@ -3212,8 +3227,9 @@ async function saveEditedRecord() {
   const record = records.find(r => r.id === currentEditId);
   if (!record) return;
   const recordConfig = getRecordConfig(record);
-  const beforeManualEdit = { p1: clone(record.p1 || []), p2: clone(record.p2 || []), p3: clone(record.p3 || []), p3Meta: clone(record.p3Meta || []) };
-  record.sbd = normalizeSbd($('editSbd').value);
+  const beforeManualEdit = { p1: clone(record.p1 || []), p2: clone(record.p2 || []), p3: clone(record.p3 || []), p3Meta: clone(record.p3Meta || []), sbd: String(record.sbd || ''), examCode: String(record.examCode || '') };
+  const editedSbd = String($('editSbd').value || '').trim();
+  record.sbd = /^\d{8}$/.test(editedSbd) ? editedSbd : '';
   record.examCode = $('editCode').value.trim();
   record.room = $('editRoom').value.trim();
   record.className = $('editClass').value.trim();
@@ -3239,6 +3255,12 @@ async function saveEditedRecord() {
         ?? beforeManualEdit.p3Meta?.[item.question]?.candidateTokensByColumn?.[item.column] ?? null;
       const finalTokens = String(record.p3?.[item.question] ?? '').trim().replace(/\./g, ',').split('');
       after = finalTokens[item.column] ?? null;
+    } else if (item.part === 'identitySbd') {
+      before = beforeManualEdit.sbd[item.column] || null;
+      after = String(record.sbd || '')[item.column] || null;
+    } else if (item.part === 'identityCode') {
+      before = beforeManualEdit.examCode[item.column] || null;
+      after = String(record.examCode || '')[item.column] || null;
     }
     const explicitlyConfirmed = !!$('confirmAiReviewCases')?.checked;
     const changedInEditor = String(before ?? '') !== String(after ?? '');
@@ -3300,9 +3322,24 @@ function getGeminiApiKey() {
   catch (_) { return ''; }
 }
 
+function isGeminiIdentityCropEnabled() {
+  try { return localStorage.getItem(GEMINI_IDENTITY_CONSENT_KEY) === 'true'; }
+  catch (_) { return false; }
+}
+
+function saveGeminiIdentityCropConsent() {
+  const enabled = !!$('geminiIdentityCropConsent')?.checked;
+  try { localStorage.setItem(GEMINI_IDENTITY_CONSENT_KEY, enabled ? 'true' : 'false'); }
+  catch (_) { toast('Không lưu được tùy chọn quyền riêng tư trên thiết bị.'); return; }
+  updateAiReviewPanel();
+  toast(enabled ? 'Đã cho phép gửi crop SBD/mã đề nghi ngờ lên Gemini.' : 'Đã tắt gửi crop SBD/mã đề lên Gemini.');
+}
+
 function initializeGeminiSettings() {
   const input = $('geminiApiKeyInput');
   if (input) input.value = getGeminiApiKey();
+  const identityConsent = $('geminiIdentityCropConsent');
+  if (identityConsent) identityConsent.checked = isGeminiIdentityCropEnabled();
   updateGeminiKeyStatus();
 }
 
@@ -3359,11 +3396,13 @@ function getAiReviewCasesForRecord(record) {
 }
 
 function getAiReviewSummary(sourceRecords = getScopedRecords()) {
-  let total = 0, pending = 0, accepted = 0, changed = 0, unresolved = 0, errors = 0, reviewedRecords = 0;
+  let total = 0, pending = 0, accepted = 0, changed = 0, unresolved = 0, errors = 0, reviewedRecords = 0, identity = 0, missingMarks = 0;
   for (const record of sourceRecords) {
     const cases = getAiReviewCasesForRecord(record);
     total += cases.length;
     for (const item of cases) {
+      if (item.part === 'identitySbd' || item.part === 'identityCode') identity++;
+      if (item.reasonCode === 'missing-possible-mark' || item.reasonCode === 'identity-digit-not-read') missingMarks++;
       if (item.reviewStatus === 'ACCEPTED' || item.reviewStatus === 'MANUAL') accepted++;
       else if (item.reviewStatus === 'ERROR') { errors++; unresolved++; }
       else if (item.reviewStatus === 'UNRESOLVED') unresolved++;
@@ -3372,7 +3411,7 @@ function getAiReviewSummary(sourceRecords = getScopedRecords()) {
     }
     if (cases.length && cases.every(item => ['ACCEPTED', 'MANUAL'].includes(item.reviewStatus))) reviewedRecords++;
   }
-  return { total, pending, accepted, changed, unresolved, errors, reviewedRecords,
+  return { total, pending, accepted, changed, unresolved, errors, reviewedRecords, identity, missingMarks,
     complete: pending === 0 && unresolved === 0 };
 }
 
@@ -3389,7 +3428,7 @@ function updateAiReviewPanel() {
       ? `Không có câu/ô nghi ngờ trong ${scoped.length} phiếu. Đã đủ điều kiện xuất bảng điểm chính thức.`
       : `Không có câu/ô cần AI, nhưng vẫn còn phiếu chưa đủ điều kiện xuất chính thức (điểm, SBD/mã đề hoặc đáp án).`;
     else if (aiReviewRunning) label.textContent = `Đang kiểm tra AI · đã xử lý ${summary.accepted + summary.unresolved}/${summary.total} trường hợp · thay đổi ${summary.changed}.`;
-    else label.textContent = `Nghi ngờ ${summary.total} trường hợp · đã xử lý ${summary.accepted}/${summary.total} · AI thay đổi ${summary.changed} · còn cần rà soát ${summary.pending + summary.unresolved}.`;
+    else label.textContent = `Có ${summary.total} vùng cần kiểm tra · ${summary.missingMarks} vùng có thể bị bỏ sót dấu tô · ${summary.identity} cột SBD/mã đề${summary.identity && !isGeminiIdentityCropEnabled() ? ' (đang tắt gửi định danh trong Cài đặt)' : ''} · đã xử lý ${summary.accepted}/${summary.total} · AI thay đổi ${summary.changed} · còn rà soát ${summary.pending + summary.unresolved}.`;
   }
   if (btn) {
     btn.disabled = aiReviewRunning || !scoped.length || !summary.pending && !summary.errors;
@@ -3410,6 +3449,11 @@ function updateAiReviewPanel() {
 }
 
 function aiCaseCurrentValue(record, item) {
+  if (item.part === 'identitySbd' || item.part === 'identityCode') {
+    const value = String(item.part === 'identitySbd' ? (record.sbd || '') : (record.examCode || ''));
+    const digit = value[item.column];
+    return /^\d$/.test(String(digit || '')) ? digit : null;
+  }
   if (item.part === 'p1') return record.p1?.[item.question] ?? null;
   if (item.part === 'p2') {
     const value = record.p2?.[item.question]?.[item.sub];
@@ -3426,7 +3470,8 @@ function normalizeAiDecision(raw, item) {
   const validConfidence = Number.isFinite(confidence) && confidence >= 0 && confidence <= 1;
   const allowed = item.part === 'p1' ? ['A','B','C','D','']
     : item.part === 'p2' ? ['DUNG','SAI','']
-      : ['0','1','2','3','4','5','6','7','8','9','-',',',''];
+      : (item.part === 'identitySbd' || item.part === 'identityCode') ? ['0','1','2','3','4','5','6','7','8','9','']
+        : ['0','1','2','3','4','5','6','7','8','9','-',',',''];
   if (decision === 'BLANK') selected = '';
   if (!['MARKED','BLANK','DOUBLE','UNCERTAIN'].includes(decision) || !allowed.includes(selected) || !validConfidence) {
     throw new Error('Gemini trả về định dạng hoặc lựa chọn không hợp lệ.');
@@ -3469,10 +3514,17 @@ async function cropAiReviewBlob(sourceBlob, rect) {
 }
 
 function aiCasePrompt(item) {
-  const place = item.part === 'p1' ? `Phần I, câu ${item.questionNumber}, bốn lựa chọn A, B, C, D từ trái sang phải.`
-    : item.part === 'p2' ? `Phần II, câu ${item.questionNumber}${item.subLabel}, hai lựa chọn ĐÚNG ở bên trái và SAI ở bên phải.`
-      : `Phần III, câu ${item.questionNumber}, cột chữ số thứ ${item.columnNumber}. Các vòng tròn chữ số 0 đến 9 chạy từ trên xuống dưới; cột này có thể có dấu trừ/phẩy ở vùng phía trên nếu được in.`;
-  return `Bạn là bộ đọc phiếu trắc nghiệm OMR độc lập. Hãy chỉ đọc dấu chì nhìn thấy trong ảnh crop, không suy luận đáp án đúng của đề.\nVị trí: ${place}\nBút chì học sinh sử dụng là 2B. Phân biệt dấu tô chủ động với graphite nhạt, vụn hoặc thưa còn sót sau khi tẩy. Ưu tiên dấu có nét chì đậm và diện tích/phân bố rõ hơn; không tính vết chì mờ sau tẩy như một lựa chọn. Nếu hai dấu đều rõ ràng là được tô chủ động, trả DOUBLE. Nếu ảnh không đủ bằng chứng, trả UNCERTAIN. Nếu không có dấu tô, trả BLANK. Không được đoán.\nChỉ trả JSON: {"decision":"MARKED|BLANK|DOUBLE|UNCERTAIN","selected":"...","confidence":0.0,"reason":"..."}. Với Phần I selected là A/B/C/D; Phần II là DUNG/SAI; Phần III là một ký tự 0-9, dấu - hoặc dấu phẩy. Khi BLANK, selected là chuỗi rỗng. Confidence từ 0 đến 1 phản ánh độ chắc chắn thị giác, không phải độ đúng của đáp án. Lý do tối đa 1 câu ngắn.`;
+  let place = '';
+  if (item.part === 'p1') place = `Phần I, câu ${item.questionNumber}, bốn lựa chọn A, B, C, D từ trái sang phải.`;
+  else if (item.part === 'p2') place = `Phần II, câu ${item.questionNumber}${item.subLabel}, hai lựa chọn ĐÚNG ở bên trái và SAI ở bên phải.`;
+  else if (item.part === 'p3') place = `Phần III, câu ${item.questionNumber}, cột chữ số thứ ${item.columnNumber}. Các vòng tròn chữ số 0 đến 9 chạy từ trên xuống dưới; cột này có thể có dấu trừ/phẩy ở vùng phía trên nếu được in.`;
+  else if (item.part === 'identitySbd') place = `Số báo danh (SBD), cột thứ ${item.columnNumber} trong 8 cột. Mười vòng tròn số 0 đến 9 chạy từ trên xuống dưới.`;
+  else if (item.part === 'identityCode') place = `Mã đề, cột thứ ${item.columnNumber} trong 4 cột. Mười vòng tròn số 0 đến 9 chạy từ trên xuống dưới.`;
+  const missingNote = item.reasonCode === 'missing-possible-mark'
+    ? `\nOpenCV chưa đọc ra lựa chọn ở vùng này. Có thể học sinh đã tô nhưng ánh lóa, bóng hoặc giấy cong làm mất dấu. Hãy kiểm tra kỹ nét chì mờ; chỉ trả BLANK khi thực sự không thấy dấu tô.`
+    : item.reasonCode === 'identity-digit-not-read'
+      ? `\nOpenCV chưa đọc được chữ số ở cột này. Hãy đọc dấu tô 2B nếu nhìn thấy; nếu không có dấu rõ, trả BLANK.` : '';
+  return `Bạn là bộ đọc phiếu trắc nghiệm OMR độc lập. Chỉ đọc dấu chì nhìn thấy trong ảnh crop, không suy luận đáp án đúng của đề.\nVị trí: ${place}\nTrạng thái OpenCV: ${item.status || 'không rõ'}.${missingNote}\nBút chì học sinh sử dụng là 2B. Phân biệt dấu tô chủ động với graphite nhạt, vụn hoặc thưa còn sót sau khi tẩy. Ưu tiên dấu có nét chì đậm và diện tích/phân bố rõ hơn; không tính vết chì mờ sau tẩy như một lựa chọn. Nếu hai dấu đều rõ ràng là được tô chủ động, trả DOUBLE. Nếu ảnh không đủ bằng chứng, trả UNCERTAIN. Nếu không có dấu tô, trả BLANK. Không được đoán.\nChỉ trả JSON: {"decision":"MARKED|BLANK|DOUBLE|UNCERTAIN","selected":"...","confidence":0.0,"reason":"..."}. Với Phần I selected là A/B/C/D; Phần II là DUNG/SAI; Phần III là một ký tự 0-9, dấu - hoặc dấu phẩy; SBD và mã đề chỉ được chọn một chữ số 0-9. Khi BLANK, selected là chuỗi rỗng. Confidence từ 0 đến 1 phản ánh độ chắc chắn thị giác, không phải xác suất đã hiệu chuẩn. Lý do tối đa 1 câu ngắn.`;
 }
 
 async function requestGeminiDecision(apiKey, item, cropBlob) {
@@ -3556,9 +3608,15 @@ function applyAiDecisionToRecord(record, item, decision) {
     item.reviewStatus = 'UNRESOLVED'; item.aiDecision = 'UNCERTAIN'; item.reason = 'Không có lựa chọn cụ thể.'; return false;
   }
   if (!record.aiReview.originalAnswers) {
-    record.aiReview.originalAnswers = { p1: clone(record.p1 || []), p2: clone(record.p2 || []), p3: clone(record.p3 || []) };
+    record.aiReview.originalAnswers = { p1: clone(record.p1 || []), p2: clone(record.p2 || []), p3: clone(record.p3 || []), sbd: record.sbd || '', examCode: record.examCode || '' };
   }
-  if (item.part === 'p1') {
+  if (item.part === 'identitySbd' || item.part === 'identityCode') {
+    const field = item.part === 'identitySbd' ? 'sbd' : 'examCode';
+    const expectedLength = item.part === 'identitySbd' ? 8 : 4;
+    const chars = String(record[field] || '').padEnd(expectedLength, '?').slice(0, expectedLength).split('');
+    chars[item.column] = next == null ? '?' : next;
+    record[field] = chars.join('');
+  } else if (item.part === 'p1') {
     record.p1[item.question] = next;
   } else if (item.part === 'p2') {
     if (!Array.isArray(record.p2[item.question])) record.p2[item.question] = [null,null,null,null];
@@ -3605,9 +3663,20 @@ function clearResolvedAiWarnings(record) {
     } else if (item.part === 'p3') {
       const remaining = cases.some(other => other.part === 'p3' && other.question === item.question && !['ACCEPTED','MANUAL'].includes(other.reviewStatus));
       if (!remaining) record.baseWarnings = (record.baseWarnings || []).filter(w => !new RegExp(`Phần III câu ${item.questionNumber}:`).test(w));
+    } else if (item.part === 'identitySbd') {
+      const remaining = cases.some(other => other.part === 'identitySbd' && !['ACCEPTED','MANUAL'].includes(other.reviewStatus));
+      if (!remaining) record.baseWarnings = (record.baseWarnings || []).filter(w => !/(?:Số báo danh chưa đủ 8 số|SBD có cột|Vùng SBD)/i.test(String(w)));
+    } else if (item.part === 'identityCode') {
+      const remaining = cases.some(other => other.part === 'identityCode' && !['ACCEPTED','MANUAL'].includes(other.reviewStatus));
+      if (!remaining) record.baseWarnings = (record.baseWarnings || []).filter(w => !/(?:Mã đề chưa đủ 4 số|Mã đề có cột|Vùng mã đề)/i.test(String(w)));
     }
   }
   const currentCases = getAiReviewCasesForRecord(record);
+  const identityStillPending = currentCases.some(item => ['identitySbd','identityCode'].includes(item.part)
+    && !['ACCEPTED','MANUAL'].includes(item.reviewStatus));
+  if (!identityStillPending) {
+    record.baseWarnings = (record.baseWarnings || []).filter(w => !/^Vùng .*quá mờ để tự xác nhận/i.test(String(w)));
+  }
   record.aiReview.status = currentCases.every(item => ['ACCEPTED','MANUAL'].includes(item.reviewStatus)) ? 'completed' : 'needs-review';
 }
 
@@ -3620,12 +3689,15 @@ async function runAiRecheck() {
   const work = [];
   for (const record of scoped) {
     for (const item of getAiReviewCasesForRecord(record)) {
+      const isIdentity = item.part === 'identitySbd' || item.part === 'identityCode';
+      if (isIdentity && !isGeminiIdentityCropEnabled()) continue;
       if (['PENDING','ERROR'].includes(item.reviewStatus)) work.push({ record, item });
     }
     if (!getAiReviewCasesForRecord(record).length) record.aiReview = record.aiReview || { status: 'not-needed', cases: [] };
   }
   if (!work.length) {
-    toast('Không còn trường hợp nghi ngờ cần AI kiểm tra trong phạm vi này.');
+    const identityPending = scoped.some(record => getAiReviewCasesForRecord(record).some(item => ['identitySbd','identityCode'].includes(item.part) && ['PENDING','ERROR'].includes(item.reviewStatus)));
+    toast(identityPending ? 'Còn trường hợp SBD/mã đề chưa gửi. Hãy bật tùy chọn cho phép gửi crop định danh trong Cài đặt, hoặc quét lại phiếu.' : 'Không còn trường hợp nghi ngờ cần AI kiểm tra trong phạm vi này.');
     updateAiReviewPanel();
     return;
   }
@@ -3701,7 +3773,8 @@ function aiChangeNote(record) {
   const labels = changed.map(item => {
     const part = item.part === 'p1' ? `P.I C${item.questionNumber}`
       : item.part === 'p2' ? `P.II C${item.questionNumber}${item.subLabel}`
-        : `P.III C${item.questionNumber} cột ${item.columnNumber}`;
+        : item.part === 'p3' ? `P.III C${item.questionNumber} cột ${item.columnNumber}`
+          : item.part === 'identitySbd' ? `SBD cột ${item.columnNumber}` : `Mã đề cột ${item.columnNumber}`;
     const finalValue = item.resolvedValue ?? item.aiValue;
     return `${part}: ${item.originalValue ?? item.opencvValue ?? 'trống'} → ${finalValue ?? 'trống'}${item.teacherAction ? ' (GV)' : ' (AI)'}`;
   });
@@ -3715,8 +3788,8 @@ function aiChangeNote(record) {
 function getOfficialExportReadiness(sourceRecords) {
   return sourceRecords.every(record => {
     const completeScore = record.score != null && Number.isFinite(Number(record.score));
-    const identityReady = /^\d{4}$/.test(normalizeCode(record.examCode))
-      && (record.sbdRequired === false || /^\d{8}$/.test(normalizeSbd(record.sbd)));
+    const identityReady = /^\d{4}$/.test(String(record.examCode ?? '').trim())
+      && (record.sbdRequired === false || /^\d{8}$/.test(String(record.sbd ?? '').trim()));
     const keyReady = !(record.warnings || []).some(w => /đáp án phiên\/mã đề chưa nhập đủ/i.test(String(w)));
     const aiReady = getAiReviewCasesForRecord(record).every(item => ['ACCEPTED','MANUAL'].includes(item.reviewStatus));
     return completeScore && identityReady && !record.needsReview && record.scanValid !== false && keyReady && aiReady;
@@ -3744,9 +3817,9 @@ function exportOfficialExcel() {
     ]);
     for (const item of getAiReviewCasesForRecord(record)) {
       auditRows.push([
-        record.sbd || '', record.examCode || '', item.part === 'p1' ? 'Phần I' : item.part === 'p2' ? 'Phần II' : 'Phần III',
-        item.part === 'p2' ? `${item.questionNumber}${item.subLabel}` : item.questionNumber,
-        item.part === 'p3' ? item.columnNumber : '', item.originalValue ?? item.opencvValue ?? '', item.resolvedValue ?? item.aiValue ?? '',
+        record.sbd || '', record.examCode || '', item.part === 'p1' ? 'Phần I' : item.part === 'p2' ? 'Phần II' : item.part === 'p3' ? 'Phần III' : item.part === 'identitySbd' ? 'SBD' : 'Mã đề',
+        item.part === 'p2' ? `${item.questionNumber}${item.subLabel}` : ((item.part === 'identitySbd' || item.part === 'identityCode') ? 'Cột định danh' : item.questionNumber),
+        (item.part === 'p3' || item.part === 'identitySbd' || item.part === 'identityCode') ? item.columnNumber : '', item.originalValue ?? item.opencvValue ?? '', item.resolvedValue ?? item.aiValue ?? '',
         item.teacherAction ? `${item.aiDecision || 'AI'} → ${item.teacherAction}` : (item.aiDecision || (item.reviewStatus === 'MANUAL' ? 'TEACHER_EDIT' : '')), item.confidence ?? '',
         item.reviewStatus === 'ACCEPTED' ? 'AI xác nhận' : item.reviewStatus === 'MANUAL' ? 'Giáo viên xác nhận' : 'Chưa giải quyết',
         item.reason || '', record.aiReview?.reviewedAt || ''
@@ -3770,7 +3843,7 @@ function exportOfficialExcel() {
     ['Ngày xuất', new Date().toLocaleString('vi-VN')],
     ['Nguyên tắc', 'OpenCV chấm toàn bộ phiếu; Gemini chỉ xem lại các ô/câu được đánh dấu nghi ngờ. Điểm được tính lại bằng công thức Chấm TN hiện hành.'],
     ['Ghi chú AI', 'Cột Ghi chú AI trong sheet Bang diem chinh thuc nêu rõ bài/câu đã được AI hoặc giáo viên điều chỉnh. Sheet Nhat ky AI lưu đáp án ban đầu, kết luận, độ tin cậy và lý do.'],
-    ['Riêng tư', 'Ảnh crop vùng trả lời nghi ngờ được gửi trực tiếp tới Google Gemini bằng API Key do giáo viên nhập. Không gửi toàn bộ phiếu, họ tên, SBD, mã đề hoặc đáp án chuẩn.']
+    ['Riêng tư', 'Chỉ gửi ảnh crop các vùng nghi ngờ. Crop SBD/mã đề chỉ được gửi khi giáo viên bật tùy chọn riêng trong Cài đặt; không gửi toàn bộ phiếu, họ tên hoặc đáp án chuẩn.']
   ]);
   info['!cols'] = [{wch:24},{wch:120}];
   XLSX.utils.book_append_sheet(wb, info, 'Thong tin');
@@ -4325,6 +4398,7 @@ function wireEvents() {
     $('toggleGeminiKeyBtn').textContent = input.type === 'password' ? 'Hiện' : 'Ẩn';
   });
   $('clearGeminiKeyBtn').addEventListener('click', () => { $('geminiApiKeyInput').value = ''; saveGeminiApiKey(); });
+  $('geminiIdentityCropConsent').addEventListener('change', saveGeminiIdentityCropConsent);
   $('exportRosterExcelBtn').addEventListener('click', exportExcelByRoster);
   $('exportImagesBtn').addEventListener('click', () => exportImages('both'));
   $('exportOriginalsBtn').addEventListener('click', () => exportImages('original'));

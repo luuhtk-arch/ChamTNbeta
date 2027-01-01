@@ -1,41 +1,58 @@
-# Chấm TN V.1.1.058
+# Chấm TN V.1.1.059
 
-## Gemini AI hậu kiểm sau khi OpenCV chấm xong
+## Mở rộng AI hậu kiểm sau khi OpenCV chấm xong
 
-- OpenCV vẫn nhận dạng và chấm toàn bộ phiếu theo quy trình hiện có.
-- Trong lúc quét/chấm, ứng dụng không gọi Gemini và không tạo ảnh crop. Worker chỉ ghi nhận metadata nhỏ cho các câu/ô có trạng thái `DOUBLE`, `UNCERTAIN` hoặc `RESIDUE`.
-- Ở mục **Kết quả**, giáo viên bấm **Kiểm tra lại bằng AI** để chỉ gửi các crop vùng nghi ngờ từ ảnh đã căn chỉnh.
-- Gemini dùng model `gemini-3.8-flash` qua Interactions API. Kết quả bắt buộc theo JSON schema; chỉ trường hợp rõ ràng và confidence >= 0.94 mới được tự áp dụng.
-- Các trường hợp AI không chắc chắn cần giáo viên rà soát hoặc xác nhận trong cửa sổ sửa kết quả.
-- Khi đáp án thay đổi, Chấm TN tính lại bằng `scoreRecord()` hiện hành, không dùng AI để tính điểm.
-- Nút **Xuất Excel bảng điểm chính thức** chỉ mở khi toàn bộ bài trong phạm vi hợp lệ và mọi trường hợp nghi ngờ đã được giải quyết. File có sheet bảng điểm, ghi chú AI theo từng bài và nhật ký kiểm toán.
+- OpenCV tiếp tục nhận dạng và chấm toàn bộ phiếu theo quy trình hiện tại. Không gọi Gemini trong lúc camera quét/chấm.
+- Nút **Kiểm tra lại bằng AI** ở mục Kết quả chỉ gửi crop sau khi giáo viên chủ động bấm.
+- Danh sách AI bao gồm các trường hợp DOUBLE, UNCERTAIN, RESIDUE; các câu trả lời bị đọc trống nhưng vùng ảnh có dấu hiệu nét chì mờ hoặc chất lượng ảnh có rủi ro; các cột SBD/mã đề chưa đọc chắc chắn hoặc có bất thường.
+- Nhiều ghi chú cùng một câu/ý/cột được gộp thành một crop để tránh gửi lặp.
+- Các lỗi thuần cấu hình như chưa nhập đáp án chuẩn cho mã đề không gửi Gemini. Phiếu mất hình học nghiêm trọng, không có ảnh đã căn chỉnh vẫn cần chụp lại.
+- Câu trả lời trống bình thường, không có dấu hiệu hình ảnh bất thường, không được gửi để tránh phát sinh yêu cầu không cần thiết.
 
-## Cấu hình Gemini
+## SBD và mã đề
 
-Mở **Thiết lập → Cài đặt Gemini AI**, dán API Key cá nhân, bấm **Lưu API Key trên thiết bị**, sau đó bấm **Kiểm tra kết nối**. Key được lưu trong `localStorage['gemini_api_key']` trên trình duyệt hiện tại, không đi kèm gói ZIP hoặc file Excel. Mỗi thiết bị/trình duyệt cần cấu hình riêng.
+- Các cột SBD/mã đề chưa đọc được, có trạng thái nghi ngờ hoặc vùng chất lượng kém được đưa vào hàng đợi AI.
+- Vì đây là dữ liệu định danh học sinh, việc gửi crop SBD/mã đề mặc định **tắt**. Giáo viên phải bật **Cho phép AI kiểm tra SBD và mã đề** trong Cài đặt Gemini AI. Tùy chọn được lưu riêng trên thiết bị bằng localStorage.
+- Nếu không bật tùy chọn, AI vẫn kiểm tra các vùng đáp án; các cột định danh còn thiếu tiếp tục chặn xuất Excel chính thức.
 
-Vì đây là ứng dụng web tĩnh, key chạy ở phía trình duyệt và có thể bị xem bởi người có quyền truy cập thiết bị/DevTools hoặc mã cùng nguồn. Hãy giới hạn key chỉ cho Gemini API và giới hạn HTTP referrer theo tên miền website. Google không khuyến nghị nhúng API key trong ứng dụng web phía máy khách cho môi trường production; phần tích hợp này làm theo yêu cầu giáo viên tự dùng key riêng trên thiết bị. Xem thêm `HUONG-DAN-AI-GEMINI-1058.md`.
+## Câu bị OpenCV đọc trống
 
-## Dữ liệu gửi đi
+- Phần I/II: câu EMPTY được thêm vào AI nếu vùng phần đó có rủi ro chất lượng hoặc có bằng chứng nét chì cục bộ.
+- Phần III: cột EMPTY được thêm nếu vùng có rủi ro chất lượng, cột nằm giữa chuỗi ứng viên, có điểm dấu chì hoặc token ứng viên.
+- Điều này giúp tìm dấu tô có thể bị bỏ sót do lóa/bóng/giấy cong, nhưng không gửi hàng loạt câu bỏ trống rõ ràng.
 
-Khi người dùng chủ động bấm AI, chỉ ảnh crop vùng trả lời nghi ngờ được gửi đến Google Gemini. Không gửi toàn bộ phiếu, họ tên, SBD, mã đề, đáp án chuẩn hay điểm. Request dùng `store:false`. Vẫn có thể phát sinh hạn mức/chi phí theo API Key.
+## Cách sử dụng
 
-## Giới hạn
+1. Mở **Thiết lập → Cài đặt Gemini AI**.
+2. Dán Gemini API Key cá nhân, lưu và kiểm tra kết nối.
+3. Nếu muốn AI đọc cả SBD/mã đề, bật tùy chọn riêng về định danh.
+4. Chấm phiếu như bình thường; OpenCV không gọi AI và không chờ mạng.
+5. Vào **Kết quả**, chọn phiên/phòng/lớp, bấm **Kiểm tra lại bằng AI**.
+6. Các trường hợp Gemini không đủ tin cậy cần giáo viên rà soát. Chỉ khi mọi trường hợp đã giải quyết và thông tin/đáp án hợp lệ mới xuất được **Excel bảng điểm chính thức**.
 
-AI chỉ xem lại các bản ghi OpenCV đã lưu. Phiếu bị từ chối trước khi lưu (ví dụ SBD/mã đề không đọc được hoặc ảnh không đạt điều kiện) không thuộc hàng đợi AI ở phiên bản này. Chưa có API Key thật trong gói nên chưa thể thử request trực tiếp đến Gemini; phải kiểm tra bằng key riêng và phiếu thực tế trước khi dùng bảng điểm chính thức.
+## Bảo mật và dữ liệu
 
-## Những phần được giữ nguyên
+- API Key lưu trong `localStorage['gemini_api_key']` trên trình duyệt của từng thiết bị, không được đóng gói trong mã nguồn. Đây không phải kho bí mật; người có quyền truy cập thiết bị/trình duyệt có thể xem key. Hạn chế key theo API và HTTP referrer.
+- Chỉ ảnh crop của vùng nghi ngờ được gửi tới Gemini. Không gửi cả phiếu, họ tên hay đáp án chuẩn. Crop SBD/mã đề chỉ gửi khi giáo viên bật quyền riêng trong Cài đặt.
+- Request dùng `store:false`. Việc gửi ảnh vẫn sử dụng quota/chi phí Gemini theo API Key.
+
+## Xuất Excel chính thức
+
+File có sheet **Bảng điểm chính thức**, **Nhật ký AI** và **Thông tin**. Cột Ghi chú AI ghi rõ bài/câu/cột có đáp án thay đổi do AI hoặc giáo viên. Nhật ký lưu đáp án OpenCV ban đầu, giá trị AI/giáo viên chốt, độ tin cậy, quyết định, lý do và thời điểm.
+
+## Những phần giữ nguyên
 
 - Công thức và hàm tính điểm `scoreRecord()`.
-- Bộ phân loại đáp án OpenCV, tọa độ/hình học ba mẫu phiếu, xử lý camera.
-- Quy tắc cảnh báo vàng/vết tẩy và bỏ qua ô vàng khi ghép đáp án.
+- Bộ nhận dạng OpenCV và camera.
+- Ba mẫu phiếu và tọa độ hình học.
+- Quy tắc giảm cảnh báo vàng, xử lý vết tẩy 2B.
 - Độ phân giải xử lý 1800/1400 px.
-- Xuất PDF ảnh đã chấm, ảnh gốc/overlay, thống kê Cloudflare và dữ liệu phiên.
+- PDF ảnh đã chấm, Excel thông thường, ảnh gốc/overlay và thống kê Cloudflare.
 
 ## Triển khai
 
-1. Sao lưu bản hiện tại.
-2. Giải nén và tải toàn bộ nội dung bản V.1.1.058 lên hosting tĩnh.
-3. Nếu đã cấu hình thống kê Cloudflare, giữ nguyên giá trị endpoint thật trong `usage-stats-config.js`; bản gói phát hành có thể để trường này trống.
-4. Mở lại PWA để nhận Service Worker mới.
-5. Nhập Gemini API Key trong mục Thiết lập, kiểm tra kết nối, sau đó thử với một phiên nhỏ trước khi xuất bảng điểm chính thức.
+1. Sao lưu website hiện tại.
+2. Giải nén và tải toàn bộ nội dung V.1.1.059 lên hosting tĩnh.
+3. Nếu đã cấu hình Cloudflare thống kê, giữ endpoint thật trong `usage-stats-config.js`; gói phát hành để trống endpoint mặc định.
+4. Mở lại PWA để nhận cache mới.
+5. Thử AI trên một nhóm phiếu thực tế, đối chiếu với giáo viên trước khi xuất điểm chính thức.

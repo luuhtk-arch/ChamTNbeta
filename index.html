@@ -12,21 +12,21 @@
   <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32.png">
   <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
   <meta name="description" content="Ứng dụng chấm phiếu trắc nghiệm bằng camera, hỗ trợ phiếu BGD-TVL và BGD-HTK.">
-  <title>Chấm TN · V.1.1.058</title>
-  <link rel="stylesheet" href="styles.css?v=1.1.058">
-  <link rel="stylesheet" href="theme-v1.1.058.css?v=1.1.058">
-  <link rel="stylesheet" href="ai-review.css?v=1.1.058">
+  <title>Chấm TN · V.1.1.059</title>
+  <link rel="stylesheet" href="styles.css?v=1.1.059">
+  <link rel="stylesheet" href="theme-v1.1.058.css?v=1.1.059">
+  <link rel="stylesheet" href="ai-review.css?v=1.1.059">
   <script defer src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
-  <script defer src="usage-stats-config.js?v=1.1.058"></script>
-  <script defer src="usage-stats.js?v=1.1.058"></script>
-  <script defer src="app.js?v=1.1.058"></script>
+  <script defer src="usage-stats-config.js?v=1.1.059"></script>
+  <script defer src="usage-stats.js?v=1.1.059"></script>
+  <script defer src="app.js?v=1.1.059"></script>
 </head>
 <body>
   <header class="topbar">
     <a class="brand" href="#" aria-label="Chấm TN">
       <span class="brand-mark"><img src="assets/icon-192.png" alt="Logo Chấm TN" width="42" height="42"></span>
-      <span><b>Chấm TN <i class="version-badge">V.1.1.058</i></b><small>Copyright @ by TVL</small></span>
+      <span><b>Chấm TN <i class="version-badge">V.1.1.059</i></b><small>Copyright @ by TVL</small></span>
     </a>
     <div class="topbar-right">
       <span class="privacy-pill" title="OpenCV xử lý trên thiết bị; Gemini chỉ nhận ảnh crop khi giáo viên chủ động yêu cầu."><i></i> OpenCV tại máy · AI tùy chọn</span>
@@ -108,6 +108,10 @@
           <button id="clearGeminiKeyBtn" class="button button-quiet" type="button">Xóa Key</button>
         </div>
         <div id="geminiKeyStatus" class="gemini-key-status" role="status" aria-live="polite">Chưa có API Key.</div>
+        <label class="gemini-identity-consent">
+          <input id="geminiIdentityCropConsent" type="checkbox">
+          <span><b>Cho phép AI kiểm tra SBD và mã đề</b><small>Mặc định tắt. Khi bật, chỉ crop từng cột chữ số chưa đọc chắc chắn hoặc có dấu hiệu bất thường được gửi lên Gemini; không gửi họ tên hay toàn bộ phiếu.</small></span>
+        </label>
         <p class="gemini-security-note"><b>Lưu ý bảo mật:</b> Key được lưu trong localStorage của trình duyệt trên thiết bị này, không nằm trong file ứng dụng hoặc file Excel. Vì đây là website tĩnh, người có quyền truy cập trình duyệt có thể xem key. Hãy giới hạn key chỉ cho Gemini API và giới hạn HTTP referrer ở tên miền website của anh. Mỗi lần AI gọi có thể tiêu thụ hạn mức hoặc phát sinh chi phí theo tài khoản Google của bạn. Không dùng chung key nếu không cần thiết.</p>
       </section>
 
@@ -222,7 +226,7 @@
       </div>
       <section class="panel ai-review-panel" aria-labelledby="aiReviewTitle">
         <div class="ai-review-top">
-          <div><div class="panel-kicker">LƯỢT KIỂM TRA THỨ HAI</div><h3 id="aiReviewTitle">Kiểm tra các trường hợp nghi ngờ bằng AI</h3><p>Chỉ gửi ảnh crop của câu/ô có vấn đề từ ảnh đã căn chỉnh. Không gửi toàn bộ phiếu, họ tên, SBD hay đáp án chuẩn.</p></div>
+          <div><div class="panel-kicker">LƯỢT KIỂM TRA THỨ HAI</div><h3 id="aiReviewTitle">Kiểm tra các trường hợp nghi ngờ bằng AI</h3><p>Chỉ gửi ảnh crop của câu/ô có vấn đề từ ảnh đã căn chỉnh. Crop SBD/mã đề chỉ gửi khi bật tùy chọn riêng trong Cài đặt. Không gửi toàn bộ phiếu, họ tên hay đáp án chuẩn.</p></div>
           <span class="ai-review-icon" aria-hidden="true">✦</span>
         </div>
         <div class="ai-review-status-row">

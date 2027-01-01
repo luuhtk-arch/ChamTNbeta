@@ -1,4 +1,4 @@
-/* Gemini AI post-scan review UI — V.1.1.058. Presentation only. */
+/* Gemini AI post-scan review UI — V.1.1.059. Presentation only. */
 .gemini-settings-panel,
 .ai-review-panel {
   border: 1px solid rgba(92, 115, 149, .18);
@@ -55,3 +55,9 @@
   .ai-review-top, .gemini-settings-heading { gap: 10px; }
   .gemini-sparkle, .ai-review-icon { flex-basis: 36px; width: 36px; height: 36px; }
 }
+
+.gemini-identity-consent { display:flex; align-items:flex-start; gap:10px; margin:12px 0 4px; padding:12px 14px; border:1px solid #dbe5f2; border-radius:12px; background:#f8fbff; color:#293b55; cursor:pointer; }
+.gemini-identity-consent input { flex:0 0 auto; width:18px; height:18px; margin:2px 0 0; accent-color:#4f46e5; }
+.gemini-identity-consent span { display:grid; gap:4px; }
+.gemini-identity-consent b { font-size:.88rem; }
+.gemini-identity-consent small { color:#64748b; font-size:.78rem; line-height:1.45; }

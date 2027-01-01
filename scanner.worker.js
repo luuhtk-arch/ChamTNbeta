@@ -1576,7 +1576,29 @@ function decodeShortAnswerColumns(columns) {
 
 // Build small, question-level crop rectangles for optional post-scan AI review.
 // This work is metadata-only and does not run during the live camera preview.
-function buildAiReviewCases(profile, width, height, activeCounts, p1, p1Status, p2, p2Status, p3Meta) {
+function zoneHasQualityRisk(q) {
+  if (!q || !q.samples) return false;
+  return (Number(q.medianEdge) < 6.5 && Number(q.weakEdgeFraction) >= 0.75)
+    || (Number(q.medianBackgroundNoise) > 15 && Number(q.medianBackgroundGradient) > 3.5)
+    || Number(q.glareP90) > 0.20
+    || (Number(q.medianBackground) > 250 && Number(q.clippedFraction) > 0.82 && Number(q.medianEdge) < 10);
+}
+
+function groupHasFaintInkEvidence(bubbles, threshold = 0.055) {
+  const marks = (bubbles || []).filter(Boolean);
+  if (!marks.length) return false;
+  return marks.some(mark => (Number(mark.score) || 0) >= threshold
+    || (Number(mark.glareFraction) || 0) >= 0.12
+    || (Number(mark.backgroundNoise) || 0) >= 13
+    || (Number(mark.backgroundGradient) || 0) >= 2.8);
+}
+
+// Build post-scan AI review cases. Only metadata and crop rectangles are made
+// here; no network request or expensive image processing runs during scanning.
+// Empty answers are queued only when the affected region has measurable image
+// quality risk or faint local ink evidence, avoiding requests for ordinary blanks.
+function buildAiReviewCases(profile, width, height, activeCounts, p1, p1Status, p1Evidence,
+  p2, p2Status, p2Evidence, p3Meta, sbdDigits, codeDigits, imageQuality, readSbd, warnings = []) {
   const sx = width / profile.form.w;
   const sy = height / profile.form.h;
   const cases = [];
@@ -1588,17 +1610,27 @@ function buildAiReviewCases(profile, width, height, activeCounts, p1, p1Status, 
     return { x: x1, y: y1, width: x2 - x1, height: y2 - y1 };
   };
   const suspicious = status => ['DOUBLE', 'UNCERTAIN', 'RESIDUE'].includes(String(status || '').toUpperCase());
+  const hasZoneWarning = (pattern) => (warnings || []).some(message => pattern.test(String(message || '')));
+  const p1QualityRisk = zoneHasQualityRisk(imageQuality?.p1) || hasZoneWarning(/Phần I/i);
+  const p2QualityRisk = zoneHasQualityRisk(imageQuality?.p2) || hasZoneWarning(/Phần II/i);
+  const p3QualityRisk = zoneHasQualityRisk(imageQuality?.p3) || hasZoneWarning(/Phần III/i);
+  const idSbdQualityRisk = zoneHasQualityRisk(imageQuality?.identitySbd) || hasZoneWarning(/SBD/i);
+  const idCodeQualityRisk = zoneHasQualityRisk(imageQuality?.identityCode) || hasZoneWarning(/mã đề/i);
 
   for (let q = 0; q < activeCounts.p1; q++) {
     const status = p1Status[q];
-    if (!suspicious(status)) continue;
+    const missingWithRisk = String(status).toUpperCase() === 'EMPTY'
+      && (p1QualityRisk || groupHasFaintInkEvidence(p1Evidence?.[q]));
+    if (!suspicious(status) && !missingWithRisk) continue;
     const block = Math.floor(q / 10), row = q % 10;
     const xs = profile.p1X[block] || [];
     if (xs.length < 4) continue;
     const y = profile.p1Y[row];
     cases.push({
       caseId: `P1-${q + 1}`, part: 'p1', question: q, questionNumber: q + 1,
-      status, opencvValue: p1[q] ?? null, choices: ['A', 'B', 'C', 'D'],
+      status: missingWithRisk ? 'MISSING' : status,
+      reasonCode: missingWithRisk ? 'missing-possible-mark' : `opencv-${String(status).toLowerCase()}`,
+      opencvValue: p1[q] ?? null, choices: ['A', 'B', 'C', 'D'],
       rect: rectFromNative(Math.min(...xs) - 48, y - 48, Math.max(...xs) + 48, y + 48)
     });
   }
@@ -1606,13 +1638,16 @@ function buildAiReviewCases(profile, width, height, activeCounts, p1, p1Status, 
   for (let q = 0; q < activeCounts.p2; q++) {
     for (let sub = 0; sub < 4; sub++) {
       const status = p2Status[q]?.[sub];
-      if (!suspicious(status)) continue;
+      const missingWithRisk = String(status).toUpperCase() === 'EMPTY'
+        && (p2QualityRisk || groupHasFaintInkEvidence(p2Evidence?.[q]?.[sub]));
+      if (!suspicious(status) && !missingWithRisk) continue;
       const xs = profile.p2X[q] || [];
       if (xs.length < 2) continue;
       const y = profile.p2Y[sub];
       cases.push({
         caseId: `P2-${q + 1}${'abcd'[sub]}`, part: 'p2', question: q, questionNumber: q + 1,
-        sub, subLabel: 'abcd'[sub], status,
+        sub, subLabel: 'abcd'[sub], status: missingWithRisk ? 'MISSING' : status,
+        reasonCode: missingWithRisk ? 'missing-possible-mark' : `opencv-${String(status).toLowerCase()}`,
         opencvValue: p2[q]?.[sub] == null ? null : (p2[q][sub] ? 'DUNG' : 'SAI'),
         choices: ['DUNG', 'SAI'],
         rect: rectFromNative(Math.min(...xs) - 46, y - 45, Math.max(...xs) + 46, y + 45)
@@ -1623,9 +1658,15 @@ function buildAiReviewCases(profile, width, height, activeCounts, p1, p1Status, 
   for (let q = 0; q < activeCounts.p3; q++) {
     const meta = p3Meta[q];
     const statuses = meta?.columnStatuses || [];
+    const candidateTokens = meta?.candidateTokensByColumn || [];
+    const lastCandidate = Number.isInteger(meta?.candidateLastSelected) ? meta.candidateLastSelected : -1;
     for (let col = 0; col < 4; col++) {
-      const status = statuses[col];
-      if (!suspicious(status)) continue;
+      const status = statuses[col] || 'EMPTY';
+      const columnScore = Number(meta?.digitScoreByColumn?.[col]) || 0;
+      const gapInsideCandidate = status === 'EMPTY' && col <= lastCandidate;
+      const missingWithRisk = status === 'EMPTY'
+        && (p3QualityRisk || gapInsideCandidate || columnScore >= 0.05 || (candidateTokens[col] != null));
+      if (!suspicious(status) && !missingWithRisk) continue;
       const x = profile.p3X[q]?.[col];
       if (!Number.isFinite(x)) continue;
       const digitTop = profile.p3Y[0];
@@ -1636,14 +1677,50 @@ function buildAiReviewCases(profile, width, height, activeCounts, p1, p1Status, 
       const token = meta?.tokensByColumn?.[col] ?? null;
       cases.push({
         caseId: `P3-${q + 1}-COL${col + 1}`, part: 'p3', question: q, questionNumber: q + 1,
-        column: col, columnNumber: col + 1, status, opencvValue: token,
+        column: col, columnNumber: col + 1, status: missingWithRisk ? 'MISSING' : status,
+        reasonCode: missingWithRisk ? 'missing-possible-mark' : `opencv-${String(status).toLowerCase()}`,
+        opencvValue: token,
         candidateValue: meta?.candidateTokensByColumn?.[col] ?? null,
         choices: ['0','1','2','3','4','5','6','7','8','9', ...(col === 0 ? ['-'] : []), ...([1,2].includes(col) ? [','] : [])],
         rect: rectFromNative(x - 43, top, x + 43, bottom)
       });
     }
   }
-  return cases;
+
+  const addIdentityCases = (digits, xs, part, qualityRisk) => {
+    if (!Array.isArray(digits) || !Array.isArray(xs) || xs.length !== digits.length) return;
+    const ys = profile.idY || [];
+    if (ys.length < 10) return;
+    for (let col = 0; col < digits.length; col++) {
+      const digit = digits[col] || {};
+      const status = String(digit.status || 'EMPTY').toUpperCase();
+      const unread = digit.value == null || !/^\d$/.test(String(digit.value));
+      const borderlineMarked = status === 'MARKED'
+        && (Number(digit.margin) < 0.055 || Number(digit.contrast) < 0.060);
+      const needsReview = unread || suspicious(status) || (qualityRisk && (status !== 'MARKED' || borderlineMarked));
+      if (!needsReview) continue;
+      const top = Math.min(...ys), bottom = Math.max(...ys);
+      cases.push({
+        caseId: `${part === 'identitySbd' ? 'SBD' : 'CODE'}-COL${col + 1}`,
+        part, column: col, columnNumber: col + 1,
+        status: unread && status === 'EMPTY' ? 'MISSING' : status,
+        reasonCode: unread ? 'identity-digit-not-read' : borderlineMarked ? 'identity-low-confidence' : `identity-${status.toLowerCase()}`,
+        opencvValue: digit.value ?? null,
+        choices: ['0','1','2','3','4','5','6','7','8','9'],
+        rect: rectFromNative(xs[col] - 36, top - 28, xs[col] + 36, bottom + 28)
+      });
+    }
+  };
+  if (readSbd) addIdentityCases(sbdDigits, profile.idX, 'identitySbd', idSbdQualityRisk);
+  addIdentityCases(codeDigits, profile.codeX, 'identityCode', idCodeQualityRisk);
+
+  // Dedupe by semantic location: repeated warning reasons for the same question
+  // must result in one crop/request only.
+  const seen = new Set();
+  return cases.filter(item => {
+    if (seen.has(item.caseId)) return false;
+    seen.add(item.caseId); return true;
+  });
 }
 
 function readShortAnswer(gray, w, h, xs, ys, offsets, profile = getTemplateProfile()) {
@@ -1978,12 +2055,13 @@ async function scanBitmap(bitmap, preferredOrientation = null, requestedCounts =
   if (readSbd && sbdDigits.some(d => d.status === 'RESIDUE')) addWarning(warnings, sbdDigits.some(d => d.status === 'RESIDUE' && d.selected == null) ? 'SBD có cột chỉ còn dấu chì mờ/có thể là vết tẩy; cột đó không được tự chọn, cần kiểm tra lại.' : 'SBD có cột còn dấu vết tẩy bên cạnh chữ số đã chọn; cần kiểm tra lại.');
   if (codeDigits.some(d => d.status === 'RESIDUE')) addWarning(warnings, codeDigits.some(d => d.status === 'RESIDUE' && d.selected == null) ? 'Mã đề có cột chỉ còn dấu chì mờ/có thể là vết tẩy; cột đó không được tự chọn, cần kiểm tra lại.' : 'Mã đề có cột còn dấu vết tẩy bên cạnh chữ số đã chọn; cần kiểm tra lại.');
 
-  const p1 = [], p1Status = [], p1ResidueCandidates = [];
+  const p1 = [], p1Status = [], p1ResidueCandidates = [], p1Evidence = [];
   for (let q = 0; q < 40; q++) {
     if (q >= activeCounts.p1) { p1.push(null); p1Status.push('UNUSED'); p1ResidueCandidates.push(null); continue; }
     const block = Math.floor(q / 10), row = q % 10;
     const g = scoreSingleGroup(gray, w, h, profile.p1X[block], profile.p1Y[row], offsets, 'p1', classifyChoice, profile);
     p1BubbleScores.push(...g.bubbles);
+    p1Evidence.push(g.bubbles);
     p1.push(g.selected == null ? null : 'ABCD'[g.selected]);
     p1Status.push(g.status);
     p1ResidueCandidates.push(g.residueCandidate ?? null);
@@ -1991,20 +2069,21 @@ async function scanBitmap(bitmap, preferredOrientation = null, requestedCounts =
     if (g.status === 'DOUBLE' || g.status === 'UNCERTAIN') addWarning(warnings, `Phần I câu ${q + 1}: cần xác nhận lại lựa chọn.`);
   }
 
-  const p2 = [], p2Status = [], p2ResidueCandidates = [];
+  const p2 = [], p2Status = [], p2ResidueCandidates = [], p2Evidence = [];
   for (let q = 0; q < 8; q++) {
     if (q >= activeCounts.p2) { p2.push(Array(4).fill(null)); p2Status.push(Array(4).fill('UNUSED')); p2ResidueCandidates.push(Array(4).fill(null)); continue; }
-    const rowAnswers = [], rowStates = [], rowResidues = [];
+    const rowAnswers = [], rowStates = [], rowResidues = [], rowEvidence = [];
     for (let part = 0; part < 4; part++) {
       const g = scoreSingleGroup(gray, w, h, profile.p2X[q], profile.p2Y[part], offsets, 'p2', classifyChoice, profile);
       p2BubbleScores.push(...g.bubbles);
+      rowEvidence.push(g.bubbles);
       rowAnswers.push(g.selected == null ? null : g.selected === 0);
       rowStates.push(g.status);
       rowResidues.push(g.residueCandidate ?? null);
       if (g.status === 'RESIDUE') addWarning(warnings, g.selected == null ? `Phần II câu ${q + 1}${'abcd'[part]}: chỉ còn dấu chì mờ/có thể là vết tẩy; không tự tính là đáp án.` : `Phần II câu ${q + 1}${'abcd'[part]}: có dấu vết tẩy ở lựa chọn khác; dấu rõ hơn được giữ lại.`);
       if (g.status === 'DOUBLE' || g.status === 'UNCERTAIN') addWarning(warnings, `Phần II câu ${q + 1}${'abcd'[part]}: cần xác nhận Đúng/Sai.`);
     }
-    p2.push(rowAnswers); p2Status.push(rowStates); p2ResidueCandidates.push(rowResidues);
+    p2.push(rowAnswers); p2Status.push(rowStates); p2ResidueCandidates.push(rowResidues); p2Evidence.push(rowEvidence);
   }
 
   const p3 = [], p3Status = [], p3Meta = [];
@@ -2040,19 +2119,16 @@ async function scanBitmap(bitmap, preferredOrientation = null, requestedCounts =
   addImageQualityWarnings(warnings, imageQuality);
   const severelyUnclearZones = findSeverelyUnclearZones(imageQuality);
   const severeAnswerZones = severelyUnclearZones.filter(zone => zone !== 'SBD' && zone !== 'mã đề');
-  // Identity-only blur/glare is kept separate from answer-zone quality.
-  // Digits that remain uncertain are returned with UNCERTAIN states; the main
-  // thread refuses the scan and asks the teacher to reposition/re-scan. No
-  // manual identity override is offered. Severe blur in answer zones remains
-  // a hard refusal.
+  // Severe answer-area quality warnings are no longer discarded before the
+  // post-scan AI pass. Keep the geometrically valid warped image and create
+  // review cases for unanswered groups in the affected zone. AI may still
+  // return UNCERTAIN; such cases continue to block official export.
   if (severeAnswerZones.length) {
-    const reason = `Ảnh chưa đủ rõ tại ${severeAnswerZones.join(', ')} (viền ô quá mờ/tương phản thấp). Chấm TN chưa chấm và không lưu kết quả; hãy giữ máy chắc, lấy nét lại, tăng ánh sáng tản đều và tránh bóng che phiếu.`;
+    const reason = `Ảnh có vùng trả lời chưa đủ rõ tại ${severeAnswerZones.join(', ')}; các ô chưa đọc được trong vùng này sẽ được đưa vào danh sách AI kiểm tra. Nếu AI vẫn không đủ căn cứ, hãy chụp lại phiếu.`;
     addWarning(warnings, reason);
-    return { valid: false, warnings, markerCount: best.markers.length, fiducialCount: fiducials.length,
-      orientation: best.angle, answers: null, overlayBlob: null, warpedBlob: null,
-      diagnostics: { imageQuality, sharpness: Math.round(analyzeBlur(gray, w, h)) } };
   }
-  const aiReviewCases = buildAiReviewCases(profile, w, h, activeCounts, p1, p1Status, p2, p2Status, p3Meta);
+  const aiReviewCases = buildAiReviewCases(profile, w, h, activeCounts, p1, p1Status, p1Evidence,
+    p2, p2Status, p2Evidence, p3Meta, sbdDigits, codeDigits, imageQuality, readSbd, warnings);
   const answers = { sbd, examCode, p1, p1Status, p1ResidueCandidates, p2, p2Status, p2ResidueCandidates, p3, p3Status, p3Meta, aiReviewCases,
     idStates: { sbd: sbdDigits.map(d => d.status), code: codeDigits.map(d => d.status) },
     diagnostics: { markerCount: best.markers.length, outerFiducials: fiducials.length, localAnchors: offsets.length, localAnchorGroups: groupCounts, identityGuideBars: identityGuides.detected, identityGuideBarsExpected: identityGuides.total, identityGridRefined: !!identityRowAdjustments, identityAdjustmentSource, severeIdentityZones, identityRowAdjustments: identityRowAdjustments || null, identityReadMode: profile.identityReadMode || 'legacy-printed-digit', identitySbdColumns: sbdDigits.map(d => ({ value: d.value, status: d.status, top: d.top, second: d.second, margin: d.margin, baseline: d.baseline, contrast: d.contrast, confidence: d.confidence })), identityCodeColumns: codeDigits.map(d => ({ value: d.value, status: d.status, top: d.top, second: d.second, margin: d.margin, baseline: d.baseline, contrast: d.contrast, confidence: d.confidence })), imageQuality, activeCounts, orientation: best.angle, sharpness: Math.round(analyzeBlur(gray, w, h)) } };
