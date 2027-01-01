@@ -2079,3 +2079,29 @@ body[data-form-type="BGD-HTK"] .guide-corner.tr,body[data-form-type="BGD-HTK-NEW
 body[data-form-type="BGD-HTK"] .guide-corner.br,body[data-form-type="BGD-HTK-NEW"] .guide-corner.br{right:calc(2.73% - 36.5px)!important;bottom:calc(3.05% - 44px)!important;}
 body[data-form-type="BGD-HTK"] .guide-corner.bl,body[data-form-type="BGD-HTK-NEW"] .guide-corner.bl{left:calc(3.20% - 36.5px)!important;bottom:calc(3.05% - 44px)!important;}
 @media(max-width:600px){.guide-corner{border-width:1.5px!important;}}
+
+/* V.1.1.055: explicit teacher confirmation for unreadable identity fields. */
+.identity-confirm-backdrop {
+  position: fixed; inset: 0; z-index: 1200; display: grid; place-items: center;
+  padding: 18px; background: rgba(12, 18, 28, .68); backdrop-filter: blur(5px);
+}
+.identity-confirm-card {
+  width: min(100%, 520px); max-height: min(90vh, 760px); overflow: auto;
+  background: var(--panel, #fff); color: var(--text, #172033);
+  border: 1px solid var(--line, #dce2ea); border-radius: 18px;
+  padding: 22px; box-shadow: 0 24px 80px rgba(0,0,0,.28);
+}
+.identity-confirm-card h3 { margin: 5px 0 10px; font-size: 1.28rem; }
+.identity-confirm-intro { margin: 0 0 8px; color: var(--danger, #b42318); font-weight: 650; }
+.identity-confirm-note { margin: 0 0 18px; color: var(--muted, #657084); font-size: .92rem; line-height: 1.5; }
+.identity-confirm-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.identity-confirm-fields label { display: grid; gap: 7px; font-size: .9rem; font-weight: 650; }
+.identity-confirm-fields input { width: 100%; min-width: 0; border: 1px solid var(--line, #cfd6df); border-radius: 10px; padding: 12px; font: inherit; font-size: 1.2rem; font-weight: 700; letter-spacing: .12em; color: inherit; background: var(--input-bg, #fff); }
+.identity-confirm-fields input:focus { outline: 3px solid rgba(44, 123, 229, .2); border-color: var(--primary, #2875d0); }
+.identity-confirm-error { min-height: 1.3em; margin: 12px 0 0; color: var(--danger, #b42318); font-size: .88rem; }
+.identity-confirm-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 9px; margin-top: 14px; }
+@media (max-width: 520px) {
+  .identity-confirm-card { padding: 18px; }
+  .identity-confirm-fields { grid-template-columns: 1fr; }
+  .identity-confirm-actions { display: grid; grid-template-columns: 1fr 1fr; }
+}

@@ -1,19 +1,27 @@
-# Chấm TN V.1.1.054
+# Chấm TN V.1.1.055
 
-## V.1.1.054 – Bỏ điều kiện khung căn chỉnh khỏi cổng chụp; mở rộng khung hướng dẫn
+## V.1.1.055 – Tăng độ bền nhận dạng SBD/mã đề khi lóa nhẹ hoặc giấy cong nhẹ
 
 ### Thay đổi
-- Bốn hình chữ nhật góc trên camera tăng khoảng 30% kích thước: 56×68 px thành 73×88 px.
-- Nét viền giảm 50%: 4 px thành 2 px trên desktop; trên màn hình nhỏ 3 px thành 1,5 px.
-- Giữ nguyên tâm của cả bốn hình chữ nhật đối với các mẫu BGD-TVL, BGD-HTK cũ và BGD-HTK mới.
-- Bốn hình chữ nhật chỉ còn là hướng dẫn căn phiếu; không còn chặn nút chụp khi các ô vuông góc chưa nằm trong khung.
-- Vẫn bắt buộc nhận diện đủ bốn góc thực tế, đủ số mốc định vị tối thiểu, hình học hợp lệ, ảnh đủ nét và phiếu ổn định trước khi chụp.
-- Kiểm tra lại hình học và độ nét trên ảnh chụp cuối vẫn được giữ nguyên.
+- Dò viền tâm ô trong vùng SBD/mã đề với cửa sổ hiệu chỉnh rộng hơn; các phần trả lời giữ nguyên cửa sổ cũ.
+- Nhận diện 11 vạch căn HTK bằng ngưỡng tương phản thích nghi theo nền cục bộ; giảm số vạch tối thiểu từ 6 xuống 4 nhưng bắt buộc các vạch phát hiện phải phủ đủ chiều cao vùng SBD/mã đề.
+- Với phiếu BGD-TVL, dùng hai mốc neo nội bộ trong vùng định danh để ước lượng trôi hàng SBD/mã đề một cách giới hạn.
+- Lấy 3 khung hình camera liên tiếp, đánh giá hình học và độ nét, rồi chọn khung hình tốt nhất trước khi nhận dạng cuối cùng.
+- Khi phiếu đã định vị hợp lệ nhưng SBD hoặc mã đề không đọc chắc chắn, app mở hộp xác nhận để giáo viên nhập lại. Mã đề chỉ được chấp nhận khi tồn tại đáp án hợp lệ trong phiên; không tự chấm theo mã đề không xác nhận.
+- Nếu chỉ vùng SBD/mã đề quá mờ, giữ lại phần trả lời và yêu cầu xác nhận thủ công thay vì từ chối toàn bộ ảnh. Vùng trả lời quá mờ vẫn bị từ chối như trước.
 
 ### Không thay đổi
-- Thuật toán nhận dạng SBD/mã đề và các ngưỡng phân loại đáp án.
-- Tọa độ, cấu trúc mẫu phiếu và công thức tính điểm.
-- Quy tắc xử lý vết tẩy, cảnh báo vàng, lưu kết quả, xuất file và thống kê.
+- Công thức tính điểm và luồng tính điểm.
+- Tọa độ/hình học của ba mẫu phiếu.
+- Quy tắc nhận dạng dấu tẩy, cảnh báo vàng và loại bỏ ô vàng khỏi đáp án.
+- Độ phân giải xử lý 1800/1400 px.
+- Hệ thống lưu trữ cục bộ và endpoint thống kê Cloudflare.
 
 ### Lưu ý
-Khung căn chỉnh không còn là điều kiện cho phép chụp. Tuy nhiên, nếu thiếu góc phiếu thực tế hoặc thiếu mốc định vị, app vẫn không cho chụp để tránh sai phối cảnh.
+Hiệu chỉnh giấy cong ở bản này là hiệu chỉnh cục bộ giới hạn theo các mốc in hiện có, không phải mô hình dewarping phi tuyến toàn trang. Với giấy gấp mạnh, lóa trắng che mất nét hoặc thiếu mốc hình học, app vẫn có thể yêu cầu chụp lại. Hộp xác nhận thủ công chỉ giải quyết SBD/mã đề; giáo viên phải đối chiếu với phiếu gốc.
+
+### Kiểm soát bổ sung
+- Nếu không tạo được ảnh đánh giá trong loạt chụp 3 khung hình, camera tự mở lại cơ hội thử sau thời gian chờ ngắn; không giữ nút chụp ở trạng thái khóa.
+- Khi giáo viên xác nhận SBD/mã đề thủ công, dòng định danh trên ảnh đánh dấu được cập nhật theo thông tin xác nhận, còn vùng đáp án và điểm được giữ nguyên.
+- Ngưỡng nhận vạch ngang HTK được hiệu chỉnh để hỗ trợ vạch mảnh ở kích thước phiếu 1400 px.
+- Chấm điểm chọn khung hình camera ưu tiên độ nét của cả hai vùng SBD và mã đề, có phạt tương đối khi vùng định danh bị bão hòa sáng; đây chỉ là tiêu chí xếp hạng 3 khung hình, không tự phục hồi vùng lóa đã mất chi tiết.

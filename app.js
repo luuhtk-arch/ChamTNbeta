@@ -872,7 +872,7 @@ function ensureKey(code) {
 function initWorker() {
   if (worker) return worker;
   try {
-    worker = new Worker('./scanner.worker.js?v=1.1.054');
+    worker = new Worker('./scanner.worker.js?v=1.1.055');
     worker.onmessage = (event) => {
       const { id, result, error, type, stage } = event.data || {};
       const pending = workerPending.get(id);
@@ -955,6 +955,37 @@ function overlayScoreText(value, notApplicable = false) {
   if (notApplicable) return '—';
   if (value == null || !Number.isFinite(Number(value))) return '—';
   return Number(value).toFixed(2).replace('.', ',');
+}
+
+async function addManualIdentityHeaderOverlay(sourceBlob, record) {
+  if (!sourceBlob || !record?.diagnostics?.identityManualConfirmation) return sourceBlob;
+  let bitmap;
+  try { bitmap = await createImageBitmap(sourceBlob); }
+  catch (error) { console.warn('Không thể cập nhật thông tin định danh trên ảnh:', error); return sourceBlob; }
+  try {
+    const width = bitmap.width, height = bitmap.height;
+    const scale = width / 1100;
+    const canvas = document.createElement('canvas');
+    canvas.width = width; canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return sourceBlob;
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    // The worker has already drawn its initial SBD/code label. Replace only
+    // that small label area so a teacher-confirmed identity is also reflected
+    // on the stored annotated image; no answer marks or scoring pixels change.
+    ctx.fillStyle = 'rgba(255,255,255,.96)';
+    ctx.fillRect(24 * scale, 12 * scale, 490 * scale, 42 * scale);
+    ctx.fillStyle = '#122033';
+    ctx.font = `bold ${20 * scale}px sans-serif`;
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText(`SBD: ${record.sbd || ''}   Mã đề: ${record.examCode || ''}`, 36 * scale, 40 * scale);
+    return await new Promise(resolve => canvas.toBlob(blob => resolve(blob || sourceBlob), 'image/png'));
+  } catch (error) {
+    console.warn('Không thể ghi thông tin định danh đã xác nhận lên ảnh:', error);
+    return sourceBlob;
+  } finally {
+    bitmap.close?.();
+  }
 }
 
 async function addScoreSummaryOverlay(sourceBlob, record) {
@@ -2087,6 +2118,94 @@ function getScanRefusalMessage(scan, answerKeyMap, exceptionMap, readSbd = true)
   return `${issues.join('; ')}. Kiểm tra và quét lại!`;
 }
 
+function needsIdentityManualConfirmation(scan, refusalMessage) {
+  return !!scan?.valid && /Chưa quét được SBD|Chưa quét được Mã đề|Mã đề\s+\d{1,4}\s+không có trong đáp án/.test(String(refusalMessage || ''));
+}
+
+function requestIdentityManualConfirmation(scan, answerKeyMap, exceptionMap, readSbd = true, refusalMessage = '') {
+  const answers = scan?.answers || {};
+  const currentSbd = /^\d{8}$/.test(String(answers.sbd || '')) ? String(answers.sbd) : '';
+  const currentCode = /^\d{4}$/.test(String(answers.examCode || '')) ? String(answers.examCode) : '';
+  const validCodes = Object.keys(answerKeyMap || {}).map(normalizeCode)
+    .filter(code => /^\d{4}$/.test(code))
+    .filter((code, index, all) => all.indexOf(code) === index)
+    .filter(code => hasAnyScoringKeyData(answerKeyMap?.[code], exceptionMap?.[code]))
+    .sort();
+  const backdrop = document.createElement('div');
+  backdrop.className = 'identity-confirm-backdrop';
+  backdrop.innerHTML = `
+    <section class="identity-confirm-card" role="dialog" aria-modal="true" aria-labelledby="identityConfirmTitle">
+      <div class="eyebrow">XÁC NHẬN THÔNG TIN PHIẾU</div>
+      <h3 id="identityConfirmTitle">Một vài chữ số chưa đọc chắc chắn</h3>
+      <p class="identity-confirm-intro">${escapeHtml(refusalMessage || 'Vui lòng kiểm tra SBD và mã đề theo phiếu gốc.')}</p>
+      <p class="identity-confirm-note">Ảnh và các câu trả lời vẫn được giữ nguyên. Chỉ nhập lại thông tin định danh; app sẽ chỉ chấm khi mã đề khớp với đáp án đã khai báo.</p>
+      <div class="identity-confirm-fields">
+        ${readSbd ? `<label>Số báo danh (8 chữ số)<input id="identityConfirmSbd" inputmode="numeric" autocomplete="off" maxlength="8" value="${escapeHtml(currentSbd)}" placeholder="Nhập SBD trên phiếu"></label>` : ''}
+        <label>Mã đề (4 chữ số)<input id="identityConfirmCode" inputmode="numeric" autocomplete="off" maxlength="4" list="identityConfirmCodeList" value="${escapeHtml(currentCode)}" placeholder="Nhập mã đề trên phiếu"><datalist id="identityConfirmCodeList">${validCodes.map(code => `<option value="${escapeHtml(code)}"></option>`).join('')}</datalist></label>
+      </div>
+      <p class="identity-confirm-error" id="identityConfirmError" role="alert" aria-live="polite"></p>
+      <div class="identity-confirm-actions"><button class="button button-quiet" type="button" id="identityConfirmCancel">Hủy / quét lại</button><button class="button button-primary" type="button" id="identityConfirmApply">Xác nhận và chấm</button></div>
+    </section>`;
+  document.body.appendChild(backdrop);
+  const sbdInput = $('identityConfirmSbd');
+  const codeInput = $('identityConfirmCode');
+  const errorEl = $('identityConfirmError');
+  const remove = value => { backdrop.remove(); document.removeEventListener('keydown', onKeyDown); return value; };
+  const finish = (resolve, value) => resolve(remove(value));
+  return new Promise(resolve => {
+    const cancel = () => finish(resolve, null);
+    const apply = () => {
+      const sbd = readSbd ? normalizeSbd(sbdInput?.value || '') : '';
+      const codeRaw = String(codeInput?.value || '').trim().replace(/\D/g, '');
+      const code = normalizeCode(codeRaw);
+      if (readSbd && (!/^\d{8}$/.test(sbd) || String(sbdInput.value).replace(/\D/g, '').length !== 8)) {
+        errorEl.textContent = 'SBD phải gồm đúng 8 chữ số. Hãy đối chiếu phiếu gốc.';
+        sbdInput?.focus(); return;
+      }
+      if (!/^\d{4}$/.test(code) || codeRaw.length !== 4) {
+        errorEl.textContent = 'Mã đề phải gồm đúng 4 chữ số.';
+        codeInput.focus(); return;
+      }
+      const key = answerKeyMap?.[code];
+      if (!key || !hasAnyScoringKeyData(key, exceptionMap?.[code])) {
+        errorEl.textContent = `Mã đề ${code} chưa có đáp án hợp lệ trong phiên này. Hãy kiểm tra mã đề hoặc nhập đáp án trước.`;
+        codeInput.focus(); return;
+      }
+      finish(resolve, { sbd, code });
+    };
+    const onKeyDown = event => {
+      if (event.key === 'Escape') { event.preventDefault(); cancel(); }
+      else if (event.key === 'Enter') { event.preventDefault(); apply(); }
+    };
+    $('identityConfirmCancel').addEventListener('click', cancel);
+    $('identityConfirmApply').addEventListener('click', apply);
+    backdrop.addEventListener('click', event => { if (event.target === backdrop) cancel(); });
+    document.addEventListener('keydown', onKeyDown);
+    (sbdInput || codeInput).focus();
+    (sbdInput || codeInput).select?.();
+  });
+}
+
+function applyManualIdentityConfirmation(scan, identity, readSbd = true) {
+  const answers = scan.answers || (scan.answers = {});
+  answers.sbd = readSbd ? identity.sbd : '';
+  answers.examCode = identity.code;
+  const states = answers.idStates || (answers.idStates = {});
+  if (readSbd) states.sbd = Array(8).fill('MANUAL');
+  states.code = Array(4).fill('MANUAL');
+  answers.diagnostics = answers.diagnostics || {};
+  answers.diagnostics.identityManualConfirmation = {
+    sbd: readSbd ? 'teacher-confirmed' : 'not-required',
+    code: 'teacher-confirmed',
+    confirmedAt: new Date().toISOString()
+  };
+  scan.warnings = (scan.warnings || []).filter(message =>
+    !/Số báo danh chưa đủ 8 số|Mã đề chưa đủ 4 số|SBD có cột|Mã đề có cột/.test(String(message))
+  );
+  addWarningUnique(scan.warnings, 'SBD/mã đề đã được giáo viên xác nhận thủ công; cần đối chiếu với phiếu gốc.');
+  return scan;
+}
+
 function showCameraIdentityError(message = 'Chưa quét được Mã đề. Kiểm tra và quét lại!') {
   if (!cameraStream || !document.body.classList.contains('camera-live')) return;
   const banner = $('cameraResultBanner');
@@ -2217,12 +2336,18 @@ async function processPhoto(bitmap, originalBlob, filename, options = {}) {
       const refusal = getScanRefusalMessage(partialScan, scanKeys, sessionForScan?.scoringExceptions || scoringExceptions, readSbd);
       if (refusal) {
         earlyRefusalMessage = refusal;
-        trackScanEvent('scan_rejected');
+        const manualIdentityPossible = needsIdentityManualConfirmation(partialScan, refusal);
+        if (!manualIdentityPossible) trackScanEvent('scan_rejected');
         if (options.cameraCapture) {
-          lastCameraIdentityRejected = true;
-          showCameraIdentityError(refusal);
-          $('qualityStatus').classList.remove('good');
-          $('qualityStatus').innerHTML = `<span class="status-dot"></span><span>${escapeHtml(refusal)} · chưa lưu kết quả</span>`;
+          lastCameraIdentityRejected = !manualIdentityPossible;
+          if (manualIdentityPossible) {
+            $('qualityStatus').classList.remove('good');
+            $('qualityStatus').innerHTML = '<span class="status-dot"></span><span>Đã đọc phiếu · cần xác nhận SBD/mã đề</span>';
+          } else {
+            showCameraIdentityError(refusal);
+            $('qualityStatus').classList.remove('good');
+            $('qualityStatus').innerHTML = `<span class="status-dot"></span><span>${escapeHtml(refusal)} · chưa lưu kết quả</span>`;
+          }
         }
         return;
       }
@@ -2246,17 +2371,51 @@ async function processPhoto(bitmap, originalBlob, filename, options = {}) {
       }
     });
 
-    const refusalMessage = earlyRefusalMessage || getScanRefusalMessage(
+    let refusalMessage = earlyRefusalMessage || getScanRefusalMessage(
       scan, scanKeys, sessionForScan?.scoringExceptions || scoringExceptions, readSbd
     );
+    if (refusalMessage && needsIdentityManualConfirmation(scan, refusalMessage)) {
+      if (options.cameraCapture) {
+        $('qualityStatus').classList.remove('good');
+        $('qualityStatus').innerHTML = '<span class="status-dot"></span><span>Chờ giáo viên xác nhận SBD/mã đề…</span>';
+      }
+      const correctedIdentity = await requestIdentityManualConfirmation(
+        scan, scanKeys, sessionForScan?.scoringExceptions || scoringExceptions, readSbd, refusalMessage
+      );
+      if (correctedIdentity) {
+        applyManualIdentityConfirmation(scan, correctedIdentity, readSbd);
+        refusalMessage = getScanRefusalMessage(
+          scan, scanKeys, sessionForScan?.scoringExceptions || scoringExceptions, readSbd
+        );
+        if (!refusalMessage) {
+          earlyRefusalMessage = '';
+          recognizedScan = scan;
+          const manualScoreStartedAt = performance.now();
+          earlyRecord = resultFromScan(scan, frozenId, filename || 'phieu.jpg', frozenContext);
+          scoreMs = performance.now() - manualScoreStartedAt;
+          trackScanEvent('scan_success');
+          if (options.cameraCapture) {
+            lastCameraIdentityRejected = false;
+            showCameraResultBanner(earlyRecord, { holdUntilFinalized: true });
+            $('qualityStatus').classList.add('good');
+            $('qualityStatus').innerHTML = '<span class="status-dot"></span><span>Đã xác nhận định danh · đang hoàn thiện ảnh…</span>';
+            pointWasShown = true;
+            pointPresentedAt = performance.now();
+            playBeep();
+          }
+        }
+      } else {
+        refusalMessage = refusalMessage || 'Giáo viên chưa xác nhận SBD/mã đề.';
+      }
+    }
     if (refusalMessage) {
       trackScanEvent('scan_rejected');
       if (options.cameraCapture) {
         lastCameraIdentityRejected = true;
-        if (!earlyRefusalMessage) showCameraIdentityError(refusalMessage);
+        showCameraIdentityError(refusalMessage);
         $('qualityStatus').classList.remove('good');
         $('qualityStatus').innerHTML = `<span class="status-dot"></span><span>${escapeHtml(refusalMessage)} · chưa lưu kết quả</span>`;
-      } else if (!earlyRefusalMessage) {
+      } else {
         toast(refusalMessage, 5200);
       }
       return null;
@@ -2275,7 +2434,8 @@ async function processPhoto(bitmap, originalBlob, filename, options = {}) {
 
     const imageFinalizeStartedAt = performance.now();
     const baseOverlayBlob = scan.overlayBlob || scan.warpedBlob || originalBlob;
-    const overlayBlob = await addScoreSummaryOverlay(baseOverlayBlob, record);
+    const identityOverlayBlob = await addManualIdentityHeaderOverlay(baseOverlayBlob, record);
+    const overlayBlob = await addScoreSummaryOverlay(identityOverlayBlob, record);
     const imageFinalizeMs = performance.now() - imageFinalizeStartedAt;
 
     let imageStoreMs = null;
@@ -2698,6 +2858,53 @@ function stopCamera() {
   document.querySelectorAll('.guide-corner').forEach(node => node.classList.remove('matched'));
 }
 
+async function captureBestCameraFrame(video, canvas, formType, selectedCenter, frameCount = 3) {
+  if (!video?.videoWidth || !video?.videoHeight) throw new Error('Camera chưa có khung hình hợp lệ.');
+  let best = null;
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  for (let index = 0; index < frameCount; index++) {
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) throw new Error('Không khởi tạo được vùng sao chép ảnh camera.');
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise(resolve => {
+      try { canvas.toBlob(resolve, 'image/jpeg', 0.94); }
+      catch (_) { resolve(null); }
+    });
+    if (blob) {
+      try {
+        const qualityBitmap = await createImageBitmap(blob);
+        const quality = await askWorker('captureQuality', qualityBitmap, { formType, selectedCenter });
+        const identityQuality = quality?.identityQuality || {};
+        const identitySharpness = Math.min(
+          Number(identityQuality.sbd?.sharpness) || 0,
+          Number(identityQuality.code?.sharpness) || 0
+        );
+        const identityGlare = Math.max(
+          Number(identityQuality.sbd?.clippedFraction) || 0,
+          Number(identityQuality.code?.clippedFraction) || 0
+        );
+        // Prefer a frame where both ID areas are legible, not merely a frame
+        // whose answer area or page border happens to be sharper. Glare is a
+        // ranking penalty only; it does not erase or invent image information.
+        const score = (quality?.geometryOk ? 100000 : 0)
+          + (Number(quality?.fiducialCount) || 0) * 20
+          + (Number(quality?.sharpness) || 0) * 35
+          + identitySharpness * 180
+          - Math.max(0, identityGlare - 0.72) * 1200
+          + (Number(quality?.selectedCandidate?.score) || 0);
+        if (!best || score > best.score) best = { blob, quality, score, frameIndex: index };
+      } catch (error) {
+        console.warn('Không đánh giá được một khung hình trong loạt chụp:', error);
+      }
+    }
+    if (index < frameCount - 1) await delay(85);
+  }
+  return best;
+}
+
 async function captureAndScan(fromAuto = false) {
   if (!cameraStream || scanBusy) return;
   const cooldownRemaining = Math.max(0, cameraPostScanReadyAt - Date.now());
@@ -2711,41 +2918,63 @@ async function captureAndScan(fromAuto = false) {
   rememberScanGroupValue();
   const video = $('cameraVideo');
   const canvas = $('cameraCanvas');
-  // Copy the native video pixels 1:1. No rotate, flip, crop or portrait canvas.
-  canvas.width = video.videoWidth;
-  canvas.height = video.videoHeight;
-  const ctx = canvas.getContext('2d', { alpha: false });
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-  const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.94));
-  if (!blob) { toast('Không tạo được ảnh từ camera.'); return; }
-  const candidateForScan = latestCameraCandidate?.corners?.length === 4
-    ? { corners: latestCameraCandidate.corners.map(point => ({ x: point.x, y: point.y })) } : null;
-  if (!candidateForScan) { toast('Chưa xác nhận được đủ 4 góc của phiếu. Chọn phiếu hoặc căn chỉnh lại.'); return; }
-
+  const liveCandidate = latestCameraCandidate?.corners?.length === 4 ? latestCameraCandidate : null;
+  if (!liveCandidate) { toast('Chưa xác nhận được đủ 4 góc của phiếu. Chọn phiếu hoặc căn chỉnh lại.'); return; }
+  const liveCorners = liveCandidate.corners.map(point => ({ x: point.x, y: point.y }));
   const selectedCenter = {
-    x: latestCameraCandidate.center?.x ?? candidateForScan.corners.reduce((sum, point) => sum + point.x, 0) / 4,
-    y: latestCameraCandidate.center?.y ?? candidateForScan.corners.reduce((sum, point) => sum + point.y, 0) / 4,
-    corners: candidateForScan.corners
+    x: liveCandidate.center?.x ?? liveCorners.reduce((sum, point) => sum + point.x, 0) / 4,
+    y: liveCandidate.center?.y ?? liveCorners.reduce((sum, point) => sum + point.y, 0) / 4,
+    corners: liveCorners
   };
-  const qualityBitmap = await createImageBitmap(canvas);
-  const finalQuality = await askWorker('captureQuality', qualityBitmap, {
-    formType: getActiveFormType(), selectedCenter
-  });
-  if (!finalQuality.ok) {
-    const finalReason = finalQuality.reason || 'Ảnh chụp chưa đạt chất lượng';
+  $('captureBtn').disabled = true;
+  $('qualityStatus').innerHTML = '<span class="status-dot"></span><span>Đang chọn ảnh rõ nhất trong 3 khung hình…</span>';
+  let bestFrame = null;
+  try {
+    bestFrame = await captureBestCameraFrame(video, canvas, getActiveFormType(), selectedCenter, 3);
+  } catch (error) {
+    console.warn('Không hoàn tất được loạt chụp camera:', error);
+  }
+  if (!bestFrame?.blob) {
+    autoLocked = false;
+    autoCaptureBlockedUntil = Date.now() + 900;
+    resetHTKStability();
+    $('captureBtn').disabled = true;
+    $('qualityStatus').classList.remove('good');
+    $('qualityStatus').innerHTML = '<span class="status-dot"></span><span>Không tạo được ảnh · camera sẽ thử lại</span>';
+    toast('Không tạo được ảnh từ camera. Hãy giữ máy ổn định rồi thử lại.');
+    return;
+  }
+  const finalQuality = bestFrame.quality;
+  if (!finalQuality?.ok) {
+    const finalReason = finalQuality?.reason || 'Ảnh chụp chưa đạt chất lượng';
     autoLocked = false;
     autoCaptureBlockedUntil = Date.now() + 1200;
     resetHTKStability();
     $('captureBtn').disabled = true;
     $('qualityStatus').classList.remove('good');
     $('qualityStatus').innerHTML = `<span class="status-dot"></span><span>${escapeHtml(finalReason)}</span>`;
-    $('sharpnessQuality').textContent = `${finalQuality.sharpness || 0} · ảnh chụp cuối`;
+    $('sharpnessQuality').textContent = `${finalQuality?.sharpness || 0} · tốt nhất trong 3 ảnh`;
     toast(finalReason, 4200);
     return;
   }
-
-  const bitmap = await createImageBitmap(canvas);
+  const blob = bestFrame.blob;
+  const candidateCorners = finalQuality.selectedCandidate?.corners?.length === 4
+    ? finalQuality.selectedCandidate.corners : liveCorners;
+  const candidateForScan = { corners: candidateCorners.map(point => ({ x: point.x, y: point.y })) };
+  let bitmap;
+  try { bitmap = await createImageBitmap(blob); }
+  catch (error) {
+    console.warn('Không mở được ảnh camera đã chọn:', error);
+    autoLocked = false;
+    autoCaptureBlockedUntil = Date.now() + 900;
+    resetHTKStability();
+    $('captureBtn').disabled = true;
+    $('qualityStatus').classList.remove('good');
+    $('qualityStatus').innerHTML = '<span class="status-dot"></span><span>Ảnh camera không đọc được · hãy thử lại</span>';
+    toast('Không mở được ảnh camera. Vui lòng thử lại.');
+    return;
+  }
+  $('sharpnessQuality').textContent = `${finalQuality.sharpness || 0} · chọn ảnh ${bestFrame.frameIndex + 1}/3`;
   selectedCameraCandidateCenter = null;
   latestCameraCandidate = null;
   cameraCandidates = [];
