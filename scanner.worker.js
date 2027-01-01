@@ -1967,9 +1967,11 @@ async function scanBitmap(bitmap, preferredOrientation = null, requestedCounts =
   addImageQualityWarnings(warnings, imageQuality);
   const severelyUnclearZones = findSeverelyUnclearZones(imageQuality);
   const severeAnswerZones = severelyUnclearZones.filter(zone => zone !== 'SBD' && zone !== 'mã đề');
-  // Identity-only blur/glare should not discard all recognized answers. The
-  // digits will be marked UNCERTAIN below and routed to the manual identity
-  // confirmation dialog. Severe blur in answer zones remains a hard refusal.
+  // Identity-only blur/glare is kept separate from answer-zone quality.
+  // Digits that remain uncertain are returned with UNCERTAIN states; the main
+  // thread refuses the scan and asks the teacher to reposition/re-scan. No
+  // manual identity override is offered. Severe blur in answer zones remains
+  // a hard refusal.
   if (severeAnswerZones.length) {
     const reason = `Ảnh chưa đủ rõ tại ${severeAnswerZones.join(', ')} (viền ô quá mờ/tương phản thấp). Chấm TN chưa chấm và không lưu kết quả; hãy giữ máy chắc, lấy nét lại, tăng ánh sáng tản đều và tránh bóng che phiếu.`;
     addWarning(warnings, reason);

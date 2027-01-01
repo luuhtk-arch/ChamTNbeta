@@ -872,7 +872,7 @@ function ensureKey(code) {
 function initWorker() {
   if (worker) return worker;
   try {
-    worker = new Worker('./scanner.worker.js?v=1.1.055');
+    worker = new Worker('./scanner.worker.js?v=1.1.056');
     worker.onmessage = (event) => {
       const { id, result, error, type, stage } = event.data || {};
       const pending = workerPending.get(id);
@@ -957,36 +957,6 @@ function overlayScoreText(value, notApplicable = false) {
   return Number(value).toFixed(2).replace('.', ',');
 }
 
-async function addManualIdentityHeaderOverlay(sourceBlob, record) {
-  if (!sourceBlob || !record?.diagnostics?.identityManualConfirmation) return sourceBlob;
-  let bitmap;
-  try { bitmap = await createImageBitmap(sourceBlob); }
-  catch (error) { console.warn('Không thể cập nhật thông tin định danh trên ảnh:', error); return sourceBlob; }
-  try {
-    const width = bitmap.width, height = bitmap.height;
-    const scale = width / 1100;
-    const canvas = document.createElement('canvas');
-    canvas.width = width; canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return sourceBlob;
-    ctx.drawImage(bitmap, 0, 0, width, height);
-    // The worker has already drawn its initial SBD/code label. Replace only
-    // that small label area so a teacher-confirmed identity is also reflected
-    // on the stored annotated image; no answer marks or scoring pixels change.
-    ctx.fillStyle = 'rgba(255,255,255,.96)';
-    ctx.fillRect(24 * scale, 12 * scale, 490 * scale, 42 * scale);
-    ctx.fillStyle = '#122033';
-    ctx.font = `bold ${20 * scale}px sans-serif`;
-    ctx.textBaseline = 'alphabetic';
-    ctx.fillText(`SBD: ${record.sbd || ''}   Mã đề: ${record.examCode || ''}`, 36 * scale, 40 * scale);
-    return await new Promise(resolve => canvas.toBlob(blob => resolve(blob || sourceBlob), 'image/png'));
-  } catch (error) {
-    console.warn('Không thể ghi thông tin định danh đã xác nhận lên ảnh:', error);
-    return sourceBlob;
-  } finally {
-    bitmap.close?.();
-  }
-}
 
 async function addScoreSummaryOverlay(sourceBlob, record) {
   if (!sourceBlob || !record || record.scanValid === false) return sourceBlob;
@@ -2118,94 +2088,6 @@ function getScanRefusalMessage(scan, answerKeyMap, exceptionMap, readSbd = true)
   return `${issues.join('; ')}. Kiểm tra và quét lại!`;
 }
 
-function needsIdentityManualConfirmation(scan, refusalMessage) {
-  return !!scan?.valid && /Chưa quét được SBD|Chưa quét được Mã đề|Mã đề\s+\d{1,4}\s+không có trong đáp án/.test(String(refusalMessage || ''));
-}
-
-function requestIdentityManualConfirmation(scan, answerKeyMap, exceptionMap, readSbd = true, refusalMessage = '') {
-  const answers = scan?.answers || {};
-  const currentSbd = /^\d{8}$/.test(String(answers.sbd || '')) ? String(answers.sbd) : '';
-  const currentCode = /^\d{4}$/.test(String(answers.examCode || '')) ? String(answers.examCode) : '';
-  const validCodes = Object.keys(answerKeyMap || {}).map(normalizeCode)
-    .filter(code => /^\d{4}$/.test(code))
-    .filter((code, index, all) => all.indexOf(code) === index)
-    .filter(code => hasAnyScoringKeyData(answerKeyMap?.[code], exceptionMap?.[code]))
-    .sort();
-  const backdrop = document.createElement('div');
-  backdrop.className = 'identity-confirm-backdrop';
-  backdrop.innerHTML = `
-    <section class="identity-confirm-card" role="dialog" aria-modal="true" aria-labelledby="identityConfirmTitle">
-      <div class="eyebrow">XÁC NHẬN THÔNG TIN PHIẾU</div>
-      <h3 id="identityConfirmTitle">Một vài chữ số chưa đọc chắc chắn</h3>
-      <p class="identity-confirm-intro">${escapeHtml(refusalMessage || 'Vui lòng kiểm tra SBD và mã đề theo phiếu gốc.')}</p>
-      <p class="identity-confirm-note">Ảnh và các câu trả lời vẫn được giữ nguyên. Chỉ nhập lại thông tin định danh; app sẽ chỉ chấm khi mã đề khớp với đáp án đã khai báo.</p>
-      <div class="identity-confirm-fields">
-        ${readSbd ? `<label>Số báo danh (8 chữ số)<input id="identityConfirmSbd" inputmode="numeric" autocomplete="off" maxlength="8" value="${escapeHtml(currentSbd)}" placeholder="Nhập SBD trên phiếu"></label>` : ''}
-        <label>Mã đề (4 chữ số)<input id="identityConfirmCode" inputmode="numeric" autocomplete="off" maxlength="4" list="identityConfirmCodeList" value="${escapeHtml(currentCode)}" placeholder="Nhập mã đề trên phiếu"><datalist id="identityConfirmCodeList">${validCodes.map(code => `<option value="${escapeHtml(code)}"></option>`).join('')}</datalist></label>
-      </div>
-      <p class="identity-confirm-error" id="identityConfirmError" role="alert" aria-live="polite"></p>
-      <div class="identity-confirm-actions"><button class="button button-quiet" type="button" id="identityConfirmCancel">Hủy / quét lại</button><button class="button button-primary" type="button" id="identityConfirmApply">Xác nhận và chấm</button></div>
-    </section>`;
-  document.body.appendChild(backdrop);
-  const sbdInput = $('identityConfirmSbd');
-  const codeInput = $('identityConfirmCode');
-  const errorEl = $('identityConfirmError');
-  const remove = value => { backdrop.remove(); document.removeEventListener('keydown', onKeyDown); return value; };
-  const finish = (resolve, value) => resolve(remove(value));
-  return new Promise(resolve => {
-    const cancel = () => finish(resolve, null);
-    const apply = () => {
-      const sbd = readSbd ? normalizeSbd(sbdInput?.value || '') : '';
-      const codeRaw = String(codeInput?.value || '').trim().replace(/\D/g, '');
-      const code = normalizeCode(codeRaw);
-      if (readSbd && (!/^\d{8}$/.test(sbd) || String(sbdInput.value).replace(/\D/g, '').length !== 8)) {
-        errorEl.textContent = 'SBD phải gồm đúng 8 chữ số. Hãy đối chiếu phiếu gốc.';
-        sbdInput?.focus(); return;
-      }
-      if (!/^\d{4}$/.test(code) || codeRaw.length !== 4) {
-        errorEl.textContent = 'Mã đề phải gồm đúng 4 chữ số.';
-        codeInput.focus(); return;
-      }
-      const key = answerKeyMap?.[code];
-      if (!key || !hasAnyScoringKeyData(key, exceptionMap?.[code])) {
-        errorEl.textContent = `Mã đề ${code} chưa có đáp án hợp lệ trong phiên này. Hãy kiểm tra mã đề hoặc nhập đáp án trước.`;
-        codeInput.focus(); return;
-      }
-      finish(resolve, { sbd, code });
-    };
-    const onKeyDown = event => {
-      if (event.key === 'Escape') { event.preventDefault(); cancel(); }
-      else if (event.key === 'Enter') { event.preventDefault(); apply(); }
-    };
-    $('identityConfirmCancel').addEventListener('click', cancel);
-    $('identityConfirmApply').addEventListener('click', apply);
-    backdrop.addEventListener('click', event => { if (event.target === backdrop) cancel(); });
-    document.addEventListener('keydown', onKeyDown);
-    (sbdInput || codeInput).focus();
-    (sbdInput || codeInput).select?.();
-  });
-}
-
-function applyManualIdentityConfirmation(scan, identity, readSbd = true) {
-  const answers = scan.answers || (scan.answers = {});
-  answers.sbd = readSbd ? identity.sbd : '';
-  answers.examCode = identity.code;
-  const states = answers.idStates || (answers.idStates = {});
-  if (readSbd) states.sbd = Array(8).fill('MANUAL');
-  states.code = Array(4).fill('MANUAL');
-  answers.diagnostics = answers.diagnostics || {};
-  answers.diagnostics.identityManualConfirmation = {
-    sbd: readSbd ? 'teacher-confirmed' : 'not-required',
-    code: 'teacher-confirmed',
-    confirmedAt: new Date().toISOString()
-  };
-  scan.warnings = (scan.warnings || []).filter(message =>
-    !/Số báo danh chưa đủ 8 số|Mã đề chưa đủ 4 số|SBD có cột|Mã đề có cột/.test(String(message))
-  );
-  addWarningUnique(scan.warnings, 'SBD/mã đề đã được giáo viên xác nhận thủ công; cần đối chiếu với phiếu gốc.');
-  return scan;
-}
-
 function showCameraIdentityError(message = 'Chưa quét được Mã đề. Kiểm tra và quét lại!') {
   if (!cameraStream || !document.body.classList.contains('camera-live')) return;
   const banner = $('cameraResultBanner');
@@ -2336,18 +2218,12 @@ async function processPhoto(bitmap, originalBlob, filename, options = {}) {
       const refusal = getScanRefusalMessage(partialScan, scanKeys, sessionForScan?.scoringExceptions || scoringExceptions, readSbd);
       if (refusal) {
         earlyRefusalMessage = refusal;
-        const manualIdentityPossible = needsIdentityManualConfirmation(partialScan, refusal);
-        if (!manualIdentityPossible) trackScanEvent('scan_rejected');
+        trackScanEvent('scan_rejected');
         if (options.cameraCapture) {
-          lastCameraIdentityRejected = !manualIdentityPossible;
-          if (manualIdentityPossible) {
-            $('qualityStatus').classList.remove('good');
-            $('qualityStatus').innerHTML = '<span class="status-dot"></span><span>Đã đọc phiếu · cần xác nhận SBD/mã đề</span>';
-          } else {
-            showCameraIdentityError(refusal);
-            $('qualityStatus').classList.remove('good');
-            $('qualityStatus').innerHTML = `<span class="status-dot"></span><span>${escapeHtml(refusal)} · chưa lưu kết quả</span>`;
-          }
+          lastCameraIdentityRejected = true;
+          showCameraIdentityError(refusal);
+          $('qualityStatus').classList.remove('good');
+          $('qualityStatus').innerHTML = `<span class="status-dot"></span><span>${escapeHtml(refusal)} · chưa lưu kết quả</span>`;
         }
         return;
       }
@@ -2374,40 +2250,6 @@ async function processPhoto(bitmap, originalBlob, filename, options = {}) {
     let refusalMessage = earlyRefusalMessage || getScanRefusalMessage(
       scan, scanKeys, sessionForScan?.scoringExceptions || scoringExceptions, readSbd
     );
-    if (refusalMessage && needsIdentityManualConfirmation(scan, refusalMessage)) {
-      if (options.cameraCapture) {
-        $('qualityStatus').classList.remove('good');
-        $('qualityStatus').innerHTML = '<span class="status-dot"></span><span>Chờ giáo viên xác nhận SBD/mã đề…</span>';
-      }
-      const correctedIdentity = await requestIdentityManualConfirmation(
-        scan, scanKeys, sessionForScan?.scoringExceptions || scoringExceptions, readSbd, refusalMessage
-      );
-      if (correctedIdentity) {
-        applyManualIdentityConfirmation(scan, correctedIdentity, readSbd);
-        refusalMessage = getScanRefusalMessage(
-          scan, scanKeys, sessionForScan?.scoringExceptions || scoringExceptions, readSbd
-        );
-        if (!refusalMessage) {
-          earlyRefusalMessage = '';
-          recognizedScan = scan;
-          const manualScoreStartedAt = performance.now();
-          earlyRecord = resultFromScan(scan, frozenId, filename || 'phieu.jpg', frozenContext);
-          scoreMs = performance.now() - manualScoreStartedAt;
-          trackScanEvent('scan_success');
-          if (options.cameraCapture) {
-            lastCameraIdentityRejected = false;
-            showCameraResultBanner(earlyRecord, { holdUntilFinalized: true });
-            $('qualityStatus').classList.add('good');
-            $('qualityStatus').innerHTML = '<span class="status-dot"></span><span>Đã xác nhận định danh · đang hoàn thiện ảnh…</span>';
-            pointWasShown = true;
-            pointPresentedAt = performance.now();
-            playBeep();
-          }
-        }
-      } else {
-        refusalMessage = refusalMessage || 'Giáo viên chưa xác nhận SBD/mã đề.';
-      }
-    }
     if (refusalMessage) {
       trackScanEvent('scan_rejected');
       if (options.cameraCapture) {
@@ -2434,8 +2276,7 @@ async function processPhoto(bitmap, originalBlob, filename, options = {}) {
 
     const imageFinalizeStartedAt = performance.now();
     const baseOverlayBlob = scan.overlayBlob || scan.warpedBlob || originalBlob;
-    const identityOverlayBlob = await addManualIdentityHeaderOverlay(baseOverlayBlob, record);
-    const overlayBlob = await addScoreSummaryOverlay(identityOverlayBlob, record);
+    const overlayBlob = await addScoreSummaryOverlay(baseOverlayBlob, record);
     const imageFinalizeMs = performance.now() - imageFinalizeStartedAt;
 
     let imageStoreMs = null;
@@ -2990,8 +2831,8 @@ async function captureAndScan(fromAuto = false) {
   stableSince = 0;
   resetHTKStability();
   if (lastCameraIdentityRejected) {
-    // Do not immediately repeat the same failed identity scan. A manual retry
-    // remains possible; automatic mode unlocks after the sheet is moved/reacquired.
+    // Do not immediately repeat the same failed identity scan. The teacher can
+    // reposition/reacquire the sheet before the next scan attempt.
     autoLocked = true;
     badQualityFrames = 0;
     autoCaptureBlockedUntil = 0;
