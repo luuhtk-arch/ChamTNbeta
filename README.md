@@ -1,32 +1,41 @@
-# Chấm TN V.1.1.057
+# Chấm TN V.1.1.058
 
-## V.1.1.057 – Bỏ xác nhận thủ công SBD/mã đề
+## Gemini AI hậu kiểm sau khi OpenCV chấm xong
 
-- Đã loại bỏ hộp thoại cho phép giáo viên nhập SBD/mã đề thay cho kết quả nhận dạng của camera.
-- Khi SBD hoặc mã đề không đọc đủ tin cậy, ứng dụng thông báo nguyên nhân và yêu cầu căn lại/chụp lại; không tự chấm và không lưu kết quả của lần quét đó.
-- Giữ nguyên chức năng chỉnh sửa thông tin của một kết quả đã lưu trong màn hình Kết quả; chức năng này không phải xác nhận thủ công trong lúc quét.
-- Giữ nguyên luồng chụp 3 khung hình, hiệu chỉnh cục bộ SBD/mã đề, bộ nhận dạng, quy tắc cảnh báo vàng và công thức tính điểm của V.1.1.055.
+- OpenCV vẫn nhận dạng và chấm toàn bộ phiếu theo quy trình hiện có.
+- Trong lúc quét/chấm, ứng dụng không gọi Gemini và không tạo ảnh crop. Worker chỉ ghi nhận metadata nhỏ cho các câu/ô có trạng thái `DOUBLE`, `UNCERTAIN` hoặc `RESIDUE`.
+- Ở mục **Kết quả**, giáo viên bấm **Kiểm tra lại bằng AI** để chỉ gửi các crop vùng nghi ngờ từ ảnh đã căn chỉnh.
+- Gemini dùng model `gemini-3.8-flash` qua Interactions API. Kết quả bắt buộc theo JSON schema; chỉ trường hợp rõ ràng và confidence >= 0.94 mới được tự áp dụng.
+- Các trường hợp AI không chắc chắn cần giáo viên rà soát hoặc xác nhận trong cửa sổ sửa kết quả.
+- Khi đáp án thay đổi, Chấm TN tính lại bằng `scoreRecord()` hiện hành, không dùng AI để tính điểm.
+- Nút **Xuất Excel bảng điểm chính thức** chỉ mở khi toàn bộ bài trong phạm vi hợp lệ và mọi trường hợp nghi ngờ đã được giải quyết. File có sheet bảng điểm, ghi chú AI theo từng bài và nhật ký kiểm toán.
 
-## V.1.1.055 – Tăng độ bền nhận dạng SBD/mã đề khi lóa nhẹ hoặc giấy cong nhẹ
+## Cấu hình Gemini
 
-### Thay đổi
-- Dò viền tâm ô trong vùng SBD/mã đề với cửa sổ hiệu chỉnh rộng hơn; các phần trả lời giữ nguyên cửa sổ cũ.
-- Nhận diện 11 vạch căn HTK bằng ngưỡng tương phản thích nghi theo nền cục bộ; giảm số vạch tối thiểu từ 6 xuống 4 nhưng bắt buộc các vạch phát hiện phải phủ đủ chiều cao vùng SBD/mã đề.
-- Với phiếu BGD-TVL, dùng hai mốc neo nội bộ trong vùng định danh để ước lượng trôi hàng SBD/mã đề một cách giới hạn.
-- Lấy 3 khung hình camera liên tiếp, đánh giá hình học và độ nét, rồi chọn khung hình tốt nhất trước khi nhận dạng cuối cùng.
-- Vùng SBD/mã đề được tách đánh giá chất lượng riêng; khi chữ số không đủ tin cậy, lần quét bị từ chối và yêu cầu quét lại.
+Mở **Thiết lập → Cài đặt Gemini AI**, dán API Key cá nhân, bấm **Lưu API Key trên thiết bị**, sau đó bấm **Kiểm tra kết nối**. Key được lưu trong `localStorage['gemini_api_key']` trên trình duyệt hiện tại, không đi kèm gói ZIP hoặc file Excel. Mỗi thiết bị/trình duyệt cần cấu hình riêng.
 
-### Không thay đổi
-- Công thức tính điểm và luồng tính điểm.
-- Tọa độ/hình học của ba mẫu phiếu.
-- Quy tắc nhận dạng dấu tẩy, cảnh báo vàng và loại bỏ ô vàng khỏi đáp án.
+Vì đây là ứng dụng web tĩnh, key chạy ở phía trình duyệt và có thể bị xem bởi người có quyền truy cập thiết bị/DevTools hoặc mã cùng nguồn. Hãy giới hạn key chỉ cho Gemini API và giới hạn HTTP referrer theo tên miền website. Google không khuyến nghị nhúng API key trong ứng dụng web phía máy khách cho môi trường production; phần tích hợp này làm theo yêu cầu giáo viên tự dùng key riêng trên thiết bị. Xem thêm `HUONG-DAN-AI-GEMINI-1058.md`.
+
+## Dữ liệu gửi đi
+
+Khi người dùng chủ động bấm AI, chỉ ảnh crop vùng trả lời nghi ngờ được gửi đến Google Gemini. Không gửi toàn bộ phiếu, họ tên, SBD, mã đề, đáp án chuẩn hay điểm. Request dùng `store:false`. Vẫn có thể phát sinh hạn mức/chi phí theo API Key.
+
+## Giới hạn
+
+AI chỉ xem lại các bản ghi OpenCV đã lưu. Phiếu bị từ chối trước khi lưu (ví dụ SBD/mã đề không đọc được hoặc ảnh không đạt điều kiện) không thuộc hàng đợi AI ở phiên bản này. Chưa có API Key thật trong gói nên chưa thể thử request trực tiếp đến Gemini; phải kiểm tra bằng key riêng và phiếu thực tế trước khi dùng bảng điểm chính thức.
+
+## Những phần được giữ nguyên
+
+- Công thức và hàm tính điểm `scoreRecord()`.
+- Bộ phân loại đáp án OpenCV, tọa độ/hình học ba mẫu phiếu, xử lý camera.
+- Quy tắc cảnh báo vàng/vết tẩy và bỏ qua ô vàng khi ghép đáp án.
 - Độ phân giải xử lý 1800/1400 px.
-- Hệ thống lưu trữ cục bộ và endpoint thống kê Cloudflare.
+- Xuất PDF ảnh đã chấm, ảnh gốc/overlay, thống kê Cloudflare và dữ liệu phiên.
 
-### Lưu ý
-Hiệu chỉnh giấy cong ở bản này là hiệu chỉnh cục bộ giới hạn theo các mốc in hiện có, không phải mô hình dewarping phi tuyến toàn trang. Với giấy gấp mạnh, lóa trắng che mất nét hoặc thiếu mốc hình học, app vẫn có thể yêu cầu chụp lại. SBD và mã đề phải được camera nhận dạng đủ tin cậy; nếu không, giáo viên cần căn lại phiếu và quét lại.
+## Triển khai
 
-### Kiểm soát bổ sung
-- Nếu không tạo được ảnh đánh giá trong loạt chụp 3 khung hình, camera tự mở lại cơ hội thử sau thời gian chờ ngắn; không giữ nút chụp ở trạng thái khóa.
-- Ngưỡng nhận vạch ngang HTK được hiệu chỉnh để hỗ trợ vạch mảnh ở kích thước phiếu 1400 px.
-- Chấm điểm chọn khung hình camera ưu tiên độ nét của cả hai vùng SBD và mã đề, có phạt tương đối khi vùng định danh bị bão hòa sáng; đây chỉ là tiêu chí xếp hạng 3 khung hình, không tự phục hồi vùng lóa đã mất chi tiết.
+1. Sao lưu bản hiện tại.
+2. Giải nén và tải toàn bộ nội dung bản V.1.1.058 lên hosting tĩnh.
+3. Nếu đã cấu hình thống kê Cloudflare, giữ nguyên giá trị endpoint thật trong `usage-stats-config.js`; bản gói phát hành có thể để trường này trống.
+4. Mở lại PWA để nhận Service Worker mới.
+5. Nhập Gemini API Key trong mục Thiết lập, kiểm tra kết nối, sau đó thử với một phiên nhỏ trước khi xuất bảng điểm chính thức.

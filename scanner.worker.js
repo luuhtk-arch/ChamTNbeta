@@ -1573,6 +1573,79 @@ function decodeShortAnswerColumns(columns) {
   };
 }
 
+
+// Build small, question-level crop rectangles for optional post-scan AI review.
+// This work is metadata-only and does not run during the live camera preview.
+function buildAiReviewCases(profile, width, height, activeCounts, p1, p1Status, p2, p2Status, p3Meta) {
+  const sx = width / profile.form.w;
+  const sy = height / profile.form.h;
+  const cases = [];
+  const rectFromNative = (left, top, right, bottom) => {
+    const x1 = clamp(Math.floor(left * sx), 0, width - 1);
+    const y1 = clamp(Math.floor(top * sy), 0, height - 1);
+    const x2 = clamp(Math.ceil(right * sx), x1 + 1, width);
+    const y2 = clamp(Math.ceil(bottom * sy), y1 + 1, height);
+    return { x: x1, y: y1, width: x2 - x1, height: y2 - y1 };
+  };
+  const suspicious = status => ['DOUBLE', 'UNCERTAIN', 'RESIDUE'].includes(String(status || '').toUpperCase());
+
+  for (let q = 0; q < activeCounts.p1; q++) {
+    const status = p1Status[q];
+    if (!suspicious(status)) continue;
+    const block = Math.floor(q / 10), row = q % 10;
+    const xs = profile.p1X[block] || [];
+    if (xs.length < 4) continue;
+    const y = profile.p1Y[row];
+    cases.push({
+      caseId: `P1-${q + 1}`, part: 'p1', question: q, questionNumber: q + 1,
+      status, opencvValue: p1[q] ?? null, choices: ['A', 'B', 'C', 'D'],
+      rect: rectFromNative(Math.min(...xs) - 48, y - 48, Math.max(...xs) + 48, y + 48)
+    });
+  }
+
+  for (let q = 0; q < activeCounts.p2; q++) {
+    for (let sub = 0; sub < 4; sub++) {
+      const status = p2Status[q]?.[sub];
+      if (!suspicious(status)) continue;
+      const xs = profile.p2X[q] || [];
+      if (xs.length < 2) continue;
+      const y = profile.p2Y[sub];
+      cases.push({
+        caseId: `P2-${q + 1}${'abcd'[sub]}`, part: 'p2', question: q, questionNumber: q + 1,
+        sub, subLabel: 'abcd'[sub], status,
+        opencvValue: p2[q]?.[sub] == null ? null : (p2[q][sub] ? 'DUNG' : 'SAI'),
+        choices: ['DUNG', 'SAI'],
+        rect: rectFromNative(Math.min(...xs) - 46, y - 45, Math.max(...xs) + 46, y + 45)
+      });
+    }
+  }
+
+  for (let q = 0; q < activeCounts.p3; q++) {
+    const meta = p3Meta[q];
+    const statuses = meta?.columnStatuses || [];
+    for (let col = 0; col < 4; col++) {
+      const status = statuses[col];
+      if (!suspicious(status)) continue;
+      const x = profile.p3X[q]?.[col];
+      if (!Number.isFinite(x)) continue;
+      const digitTop = profile.p3Y[0];
+      const digitBottom = profile.p3Y[profile.p3Y.length - 1];
+      const specialTop = col === 0 ? profile.p3MinusY : (col === 1 || col === 2 ? profile.p3CommaY : digitTop);
+      const top = Math.min(digitTop, specialTop) - 34;
+      const bottom = Math.max(digitBottom, specialTop) + 34;
+      const token = meta?.tokensByColumn?.[col] ?? null;
+      cases.push({
+        caseId: `P3-${q + 1}-COL${col + 1}`, part: 'p3', question: q, questionNumber: q + 1,
+        column: col, columnNumber: col + 1, status, opencvValue: token,
+        candidateValue: meta?.candidateTokensByColumn?.[col] ?? null,
+        choices: ['0','1','2','3','4','5','6','7','8','9', ...(col === 0 ? ['-'] : []), ...([1,2].includes(col) ? [','] : [])],
+        rect: rectFromNative(x - 43, top, x + 43, bottom)
+      });
+    }
+  }
+  return cases;
+}
+
 function readShortAnswer(gray, w, h, xs, ys, offsets, profile = getTemplateProfile()) {
   const columns = xs.map((x, columnIndex) => {
     const digitScores = ys.map(y => measureBubble(gray, w, h, x, y, offsets, 'p3', profile));
@@ -1979,7 +2052,8 @@ async function scanBitmap(bitmap, preferredOrientation = null, requestedCounts =
       orientation: best.angle, answers: null, overlayBlob: null, warpedBlob: null,
       diagnostics: { imageQuality, sharpness: Math.round(analyzeBlur(gray, w, h)) } };
   }
-  const answers = { sbd, examCode, p1, p1Status, p1ResidueCandidates, p2, p2Status, p2ResidueCandidates, p3, p3Status, p3Meta,
+  const aiReviewCases = buildAiReviewCases(profile, w, h, activeCounts, p1, p1Status, p2, p2Status, p3Meta);
+  const answers = { sbd, examCode, p1, p1Status, p1ResidueCandidates, p2, p2Status, p2ResidueCandidates, p3, p3Status, p3Meta, aiReviewCases,
     idStates: { sbd: sbdDigits.map(d => d.status), code: codeDigits.map(d => d.status) },
     diagnostics: { markerCount: best.markers.length, outerFiducials: fiducials.length, localAnchors: offsets.length, localAnchorGroups: groupCounts, identityGuideBars: identityGuides.detected, identityGuideBarsExpected: identityGuides.total, identityGridRefined: !!identityRowAdjustments, identityAdjustmentSource, severeIdentityZones, identityRowAdjustments: identityRowAdjustments || null, identityReadMode: profile.identityReadMode || 'legacy-printed-digit', identitySbdColumns: sbdDigits.map(d => ({ value: d.value, status: d.status, top: d.top, second: d.second, margin: d.margin, baseline: d.baseline, contrast: d.contrast, confidence: d.confidence })), identityCodeColumns: codeDigits.map(d => ({ value: d.value, status: d.status, top: d.top, second: d.second, margin: d.margin, baseline: d.baseline, contrast: d.contrast, confidence: d.confidence })), imageQuality, activeCounts, orientation: best.angle, sharpness: Math.round(analyzeBlur(gray, w, h)) } };
   const recognitionMs = performance.now() - scanStartedAt;
@@ -2152,4 +2226,4 @@ self.onmessage = async (event) => {
 };
 
 // Pure helpers are exposed for deterministic automated tests only.
-self.__OMR_TEST__ = { readShortAnswer, decodeShortAnswerColumns, p3ColumnOverlayMode, p3BubbleOverlayColor, normalizeActiveCounts, classifyDigitColumn, classifyIdentityDigitColumn, classifyHTKNewIdentityColumn, detectHTKIdentityTicks, readDigitColumns, classifyChoice, getTemplateProfile, findSheetCandidates, buildPairsFromCorners, chooseSheetCandidate, buildAdaptiveThresholdMap, findPreselectionComponents, getCameraGeometryResult, captureQualityForBitmap, analyzeIdentityCaptureRegions, analyzeCaptureRegion, measureBubble, summarizeBubbleQuality, fitLocalBackgroundPlane, findSeverelyUnclearZones, addImageQualityWarnings, estimateIdentityRowAdjustmentsFromAnchors, isDiscardableLightGraphite, isLikelyErasureTrace, isClearlyWeakerResidual, isComparableDoublePair, rankBubbleEvidence, rankIdentityBubbleEvidence, IDENTITY_SENSITIVITY };
+self.__OMR_TEST__ = { buildAiReviewCases, readShortAnswer, decodeShortAnswerColumns, p3ColumnOverlayMode, p3BubbleOverlayColor, normalizeActiveCounts, classifyDigitColumn, classifyIdentityDigitColumn, classifyHTKNewIdentityColumn, detectHTKIdentityTicks, readDigitColumns, classifyChoice, getTemplateProfile, findSheetCandidates, buildPairsFromCorners, chooseSheetCandidate, buildAdaptiveThresholdMap, findPreselectionComponents, getCameraGeometryResult, captureQualityForBitmap, analyzeIdentityCaptureRegions, analyzeCaptureRegion, measureBubble, summarizeBubbleQuality, fitLocalBackgroundPlane, findSeverelyUnclearZones, addImageQualityWarnings, estimateIdentityRowAdjustmentsFromAnchors, isDiscardableLightGraphite, isLikelyErasureTrace, isClearlyWeakerResidual, isComparableDoublePair, rankBubbleEvidence, rankIdentityBubbleEvidence, IDENTITY_SENSITIVITY };
