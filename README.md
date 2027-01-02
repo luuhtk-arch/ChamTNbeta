@@ -1,4 +1,4 @@
-# Chấm TN V.1.1.063
+# Chấm TN V.1.1.064
 
 ## Mở rộng AI hậu kiểm sau khi OpenCV chấm xong
 
@@ -60,7 +60,7 @@ File có sheet **Bảng điểm chính thức**, **Nhật ký AI** và **Thông 
 ## Triển khai
 
 1. Sao lưu website hiện tại.
-2. Giải nén và tải toàn bộ nội dung V.1.1.063 lên hosting tĩnh.
+2. Giải nén và tải toàn bộ nội dung V.1.1.064 lên hosting tĩnh.
 3. Nếu đã cấu hình Cloudflare thống kê, giữ endpoint thật trong `usage-stats-config.js`; gói phát hành để trống endpoint mặc định.
 4. Mở lại PWA để nhận cache mới.
 5. Thử AI trên một nhóm phiếu thực tế, đối chiếu với giáo viên trước khi xuất điểm chính thức.
@@ -84,7 +84,7 @@ File có sheet **Bảng điểm chính thức**, **Nhật ký AI** và **Thông 
 - Lưu ý: model khác có quota riêng nhưng không loại bỏ RPM/TPM/RPD hoặc giới hạn chi tiêu của project. Nếu vẫn HTTP 429 sau khi đổi model, kiểm tra quota tương ứng với project và model trong AI Studio.
 
 
-## Gom lô Gemini theo 5 nhóm và xuất PDF phiếu AI ở V.1.1.063
+## Gom lô Gemini theo 5 nhóm và xuất PDF phiếu AI ở V.1.1.064
 
 - Xếp riêng 5 nhóm SBD, mã đề, Phần I, Phần II, Phần III; nhóm không có trường hợp nghi ngờ được bỏ qua.
 - Mỗi request chứa tối đa 5 ảnh crop cùng nhóm. Các request vẫn gửi tuần tự theo hàng đợi có kiểm soát tốc độ.
@@ -92,3 +92,10 @@ File có sheet **Bảng điểm chính thức**, **Nhật ký AI** và **Thông 
 - Lần bấm thử lại chỉ gom các mục PENDING/ERROR, không gửi lại crop đã AI xác nhận.
 - Bổ sung nút **Xuất PDF phiếu đã chọn AI**: xuất mọi phiếu trong phạm vi phiên/phòng/lớp đang chọn có ít nhất một trường hợp trong hàng đợi AI. Mỗi trang có SBD, mã đề, điểm, trạng thái hậu kiểm và tóm tắt thay đổi AI. PDF dùng ảnh đã căn chỉnh sạch rồi vẽ lại điểm hiện tại để tránh hiển thị vòng đánh dấu OpenCV cũ sau khi AI sửa đáp án.
 - Không thay đổi OpenCV, `scanner.worker.js`, `scoreRecord()` hoặc công thức tính điểm.
+
+
+## Nâng cấp V.1.1.064 – Xuất Excel khi AI chưa hoàn tất và PDF chú thích tại vị trí AI
+
+- Cho phép xuất Excel bảng điểm chính thức khi còn crop AI đang chờ, lỗi API hoặc cần rà soát; trạng thái từng bài/crop được ghi rõ trong sheet bảng điểm và nhật ký AI. Phiếu chưa đọc được mã đề nhưng còn crop định danh AI đang chờ có thể được xuất với điểm để trống và cảnh báo rõ.
+- PDF phiếu hậu kiểm AI dùng ảnh đã chấm có overlay OpenCV; từng vùng AI kiểm tra được khoanh khung và gắn nhãn tại chỗ, ghi đáp án trước/sau khi thay đổi, hoặc trạng thái chờ/lỗi/rà soát.
+- Không thay đổi scanner.worker.js, scoreRecord() hoặc công thức tính điểm.

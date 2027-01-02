@@ -2,7 +2,7 @@
 window.CHAMTN_STATS_CONFIG = {
   enabled: true,
   endpoint: '', // Vi du: https://chamtn-stats-api.<subdomain>.workers.dev/api/events
-  appVersion: '1.1.063',
+  appVersion: '1.1.064',
   inactivityMinutes: 30,
   queueLimit: 500
 };

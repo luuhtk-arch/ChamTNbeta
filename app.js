@@ -3683,12 +3683,12 @@ function updateAiReviewPanel() {
     aiPdf.title = aiSelectedCount ? `Xuất PDF gồm ${aiSelectedCount} phiếu có ít nhất một trường hợp được chọn hậu kiểm AI trong phạm vi hiện tại.` : 'Phạm vi hiện tại chưa có phiếu nào được chọn hậu kiểm AI.';
   }
   if (official) {
-    const ready = scoped.length > 0 && summary.complete && getOfficialExportReadiness(scoped);
+    const ready = scoped.length > 0 && getOfficialExportReadiness(scoped);
     official.disabled = aiReviewRunning || !ready;
-    official.title = !scoped.length ? 'Chưa có phiếu trong phạm vi.' : !summary.complete
-      ? 'Cần giải quyết hết câu/ô nghi ngờ trước khi xuất bảng điểm chính thức.'
-      : !ready ? 'Còn phiếu thiếu điểm hợp lệ, SBD/mã đề hoặc đáp án chưa hoàn chỉnh.'
-        : 'Xuất Excel bảng điểm chính thức và nhật ký AI.';
+    official.title = !scoped.length ? 'Chưa có phiếu trong phạm vi.'
+      : !ready ? 'Còn phiếu chưa căn chỉnh hợp lệ hoặc thiếu dữ liệu thiết lập không thuộc phạm vi AI.'
+        : summary.complete ? 'Xuất Excel bảng điểm chính thức và nhật ký AI.'
+          : 'Có thể xuất ngay; các trường hợp AI chưa xử lý sẽ được ghi rõ trong Excel.';
   }
   const progress = $('aiReviewProgress');
   if (progress) progress.hidden = !aiReviewRunning;
@@ -4211,10 +4211,21 @@ async function runAiRecheck() {
   }
 }
 
+function aiCaseStatusLabel(item) {
+  const status = String(item?.reviewStatus || 'PENDING').toUpperCase();
+  if (status === 'ACCEPTED') return item.changed ? 'AI đã điều chỉnh' : 'AI xác nhận';
+  if (status === 'MANUAL') return item.changed ? 'Giáo viên đã điều chỉnh' : 'Giáo viên xác nhận';
+  if (status === 'ERROR') return 'Lỗi API/ảnh';
+  if (status === 'UNRESOLVED') return 'Cần rà soát';
+  return 'Chờ AI kiểm tra';
+}
+
 function aiChangeNote(record) {
   const cases = getAiReviewCasesForRecord(record);
-  const changed = cases.filter(item => item.changed && ['ACCEPTED','MANUAL'].includes(item.reviewStatus));
-  const unresolved = cases.filter(item => !['ACCEPTED','MANUAL'].includes(item.reviewStatus));
+  if (!cases.length) return 'Không có trường hợp nghi ngờ cần AI';
+  const resolved = cases.filter(item => ['ACCEPTED', 'MANUAL'].includes(item.reviewStatus));
+  const changed = resolved.filter(item => item.changed);
+  const pending = cases.filter(item => !['ACCEPTED', 'MANUAL'].includes(item.reviewStatus));
   const labels = changed.map(item => {
     const part = item.part === 'p1' ? `P.I C${item.questionNumber}`
       : item.part === 'p2' ? `P.II C${item.questionNumber}${item.subLabel}`
@@ -4223,21 +4234,54 @@ function aiChangeNote(record) {
     const finalValue = item.resolvedValue ?? item.aiValue;
     return `${part}: ${item.originalValue ?? item.opencvValue ?? 'trống'} → ${finalValue ?? 'trống'}${item.teacherAction ? ' (GV)' : ' (AI)'}`;
   });
-  if (labels.length) return `AI/GV đã thay đổi ${labels.join('; ')}`;
-  if (unresolved.length) return `Còn ${unresolved.length} trường hợp cần rà soát; chưa xuất bản chính thức`;
-  if (cases.some(item => item.reviewStatus === 'MANUAL')) return `Giáo viên đã rà soát ${cases.length} trường hợp; giữ nguyên hoặc chỉnh sửa theo nhật ký AI`;
-  if (cases.length) return `AI đã kiểm tra ${cases.length} trường hợp, không thay đổi đáp án`;
-  return 'Không có trường hợp nghi ngờ cần AI';
+  const notes = [];
+  if (labels.length) notes.push(`Đã thay đổi ${labels.join('; ')}`);
+  else if (resolved.length) notes.push(`Đã kiểm tra ${resolved.length} trường hợp, không thay đổi đáp án`);
+  const errors = pending.filter(item => item.reviewStatus === 'ERROR').length;
+  const unresolved = pending.filter(item => item.reviewStatus === 'UNRESOLVED').length;
+  const waiting = pending.filter(item => !['ERROR', 'UNRESOLVED'].includes(item.reviewStatus)).length;
+  if (pending.length) {
+    const parts = [];
+    if (waiting) parts.push(`${waiting} chờ AI`);
+    if (errors) parts.push(`${errors} lỗi API/ảnh`);
+    if (unresolved) parts.push(`${unresolved} cần rà soát`);
+    notes.push(`CÒN TỒN ĐỌNG: ${parts.join(', ')}`);
+  }
+  if (record.score == null) notes.push('CHƯA CÓ ĐIỂM: đang chờ xác định SBD/mã đề hoặc dữ liệu chấm');
+  else if (pending.length) notes.push('Điểm hiện tại là kết quả OpenCV, AI chưa hậu kiểm hết');
+  return notes.join(' | ');
+}
+
+function aiRecordStatusLabel(record) {
+  const cases = getAiReviewCasesForRecord(record);
+  if (record.score == null) return 'Chưa tính điểm';
+  if (!cases.length) return 'OpenCV đã chấm · không có nghi ngờ';
+  const unresolved = cases.filter(item => !['ACCEPTED', 'MANUAL'].includes(item.reviewStatus));
+  if (unresolved.length) return `Điểm hiện tại từ OpenCV · còn ${unresolved.length} mục AI chưa hoàn tất`;
+  return cases.some(item => item.changed) ? 'Đã hậu kiểm AI · có thay đổi' : 'Đã hậu kiểm AI · giữ nguyên';
 }
 
 function getOfficialExportReadiness(sourceRecords) {
   return sourceRecords.every(record => {
-    const completeScore = record.score != null && Number.isFinite(Number(record.score));
-    const identityReady = /^\d{4}$/.test(String(record.examCode ?? '').trim())
-      && (record.sbdRequired === false || /^\d{8}$/.test(String(record.sbd ?? '').trim()));
-    const keyReady = !(record.warnings || []).some(w => /đáp án phiên\/mã đề chưa nhập đủ/i.test(String(w)));
-    const aiReady = getAiReviewCasesForRecord(record).every(item => ['ACCEPTED','MANUAL'].includes(item.reviewStatus));
-    return completeScore && identityReady && !record.needsReview && record.scanValid !== false && keyReady && aiReady;
+    if (record.scanValid === false) return false;
+    const cases = getAiReviewCasesForRecord(record);
+    const unresolved = cases.filter(item => !['ACCEPTED', 'MANUAL'].includes(item.reviewStatus));
+    const pendingSbd = unresolved.some(item => item.part === 'identitySbd');
+    const pendingCode = unresolved.some(item => item.part === 'identityCode');
+    const codeValid = /^\d{4}$/.test(String(record.examCode ?? '').trim());
+    const sbdValid = record.sbdRequired === false || /^\d{8}$/.test(String(record.sbd ?? '').trim());
+    const keyIncomplete = (record.warnings || []).some(w => /đáp án phiên\/mã đề chưa nhập đủ/i.test(String(w)));
+    const keyMissingForCode = (record.warnings || []).some(w => /Không có đáp án cho mã đề/i.test(String(w)));
+
+    // A still-pending identity crop may be exported with an explicit provisional
+    // note and blank score when the code is not readable yet. It must never be
+    // presented as a completed score. A configured code/key is still required
+    // for all normally scored records.
+    const identityReady = (codeValid || pendingCode) && (sbdValid || pendingSbd);
+    const scoreReady = (record.score != null && Number.isFinite(Number(record.score))) || pendingCode;
+    const keyReady = !keyIncomplete && (!keyMissingForCode || pendingCode);
+    const reviewReady = !record.needsReview || pendingCode;
+    return identityReady && scoreReady && keyReady && reviewReady;
   });
 }
 
@@ -4245,55 +4289,73 @@ function exportOfficialExcel() {
   if (!window.XLSX) { toast('Không tải được thư viện Excel.'); return; }
   const sourceRecords = getScopedRecords();
   if (!sourceRecords.length) { toast('Phạm vi đang chọn chưa có phiếu để xuất.'); return; }
-  if (!getOfficialExportReadiness(sourceRecords)) { toast('Chưa thể xuất bảng điểm chính thức: cần hoàn tất điểm, SBD/mã đề, đáp án và giải quyết mọi trường hợp AI còn nghi ngờ.'); return; }
+  if (!getOfficialExportReadiness(sourceRecords)) {
+    toast('Chưa thể xuất bảng điểm: có phiếu chưa căn chỉnh hợp lệ hoặc thiếu dữ liệu thiết lập không thuộc phạm vi AI.');
+    return;
+  }
   const wb = XLSX.utils.book_new();
   const summaryRows = [[
     'STT','Họ và tên','SBD','Mã đề','Phòng','Lớp','Môn thi','Loại phiếu',
-    'Phần I đúng','Điểm Phần I','Điểm Phần II','Phần III đúng','Điểm Phần III','Tổng điểm','Điểm tối đa','Ghi chú AI'
+    'Phần I đúng','Điểm Phần I','Điểm Phần II','Phần III đúng','Điểm Phần III','Tổng điểm','Điểm tối đa','Trạng thái bảng điểm','Trạng thái AI','Ghi chú AI'
   ]];
-  const auditRows = [['SBD','Mã đề','Phần','Câu/ý','Cột','OpenCV','AI/Giáo viên xác nhận','Quyết định','Độ tin cậy','Trạng thái','Lý do','Thời điểm']];
+  const auditRows = [['SBD','Mã đề','Phần','Câu/ý','Cột','OpenCV','AI/Giáo viên xác nhận','Quyết định','Độ tin cậy','Trạng thái','Lý do / lỗi','Thời điểm']];
   sourceRecords.forEach((record, index) => {
     const roster = getSessionRosterEntries(getRecordSession(record)).find(item => item.sbd === normalizeSbd(record.sbd));
+    const aiCases = getAiReviewCasesForRecord(record);
+    const pendingCount = aiCases.filter(item => !['ACCEPTED','MANUAL'].includes(item.reviewStatus)).length;
+    const aiStatus = !aiCases.length ? 'Không có nghi ngờ'
+      : pendingCount ? `Còn ${pendingCount}/${aiCases.length} chưa hoàn tất`
+        : `Đã hoàn tất ${aiCases.length}/${aiCases.length}`;
+    let scoreStatus = aiRecordStatusLabel(record);
+    if (record.score == null && aiCases.some(item => item.part === 'identityCode' && !['ACCEPTED','MANUAL'].includes(item.reviewStatus))) {
+      scoreStatus = 'Chưa tính điểm · chờ AI xác định mã đề';
+    }
     summaryRows.push([
       index + 1, roster?.name || '', record.sbd || '', record.examCode || '', getRecordGroupValue(record, 'room'), getRecordGroupValue(record, 'className'),
       record.subject || getRecordSession(record)?.subject || '', FORM_TYPES[record.formType || getRecordSession(record)?.formType || 'BGD-TVL'],
       `${record.p1Correct ?? 0}/${record.p1Available ?? 0}`, record.p1Score ?? '', record.p2Score ?? '',
-      `${record.p3Correct ?? 0}/${record.p3Available ?? 0}`, record.p3Score ?? '', record.score ?? '', record.maxScore ?? '', aiChangeNote(record)
+      `${record.p3Correct ?? 0}/${record.p3Available ?? 0}`, record.p3Score ?? '', record.score ?? '', record.maxScore ?? '', scoreStatus, aiStatus, aiChangeNote(record)
     ]);
-    for (const item of getAiReviewCasesForRecord(record)) {
+    for (const item of aiCases) {
+      const state = aiCaseStatusLabel(item);
+      const info = item.errorInfo || item.lastErrorInfo || null;
+      const reason = [item.reason || '', info?.httpStatus ? `HTTP ${info.httpStatus}` : '', info?.category || '', info?.message || ''].filter(Boolean).join(' · ');
       auditRows.push([
         record.sbd || '', record.examCode || '', item.part === 'p1' ? 'Phần I' : item.part === 'p2' ? 'Phần II' : item.part === 'p3' ? 'Phần III' : item.part === 'identitySbd' ? 'SBD' : 'Mã đề',
         item.part === 'p2' ? `${item.questionNumber}${item.subLabel}` : ((item.part === 'identitySbd' || item.part === 'identityCode') ? 'Cột định danh' : item.questionNumber),
         (item.part === 'p3' || item.part === 'identitySbd' || item.part === 'identityCode') ? item.columnNumber : '', item.originalValue ?? item.opencvValue ?? '', item.resolvedValue ?? item.aiValue ?? '',
         item.teacherAction ? `${item.aiDecision || 'AI'} → ${item.teacherAction}` : (item.aiDecision || (item.reviewStatus === 'MANUAL' ? 'TEACHER_EDIT' : '')), item.confidence ?? '',
-        item.reviewStatus === 'ACCEPTED' ? 'AI xác nhận' : item.reviewStatus === 'MANUAL' ? 'Giáo viên xác nhận' : 'Chưa giải quyết',
-        item.reason || '', record.aiReview?.reviewedAt || ''
+        state, reason, item.lastAttemptAt || record.aiReview?.reviewedAt || ''
       ]);
     }
   });
   const ws = XLSX.utils.aoa_to_sheet(summaryRows);
-  ws['!cols'] = [{wch:6},{wch:26},{wch:14},{wch:10},{wch:12},{wch:12},{wch:20},{wch:24},{wch:13},{wch:13},{wch:13},{wch:13},{wch:13},{wch:13},{wch:13},{wch:70}];
+  ws['!cols'] = [{wch:6},{wch:26},{wch:14},{wch:10},{wch:12},{wch:12},{wch:20},{wch:24},{wch:13},{wch:13},{wch:13},{wch:13},{wch:13},{wch:13},{wch:13},{wch:44},{wch:24},{wch:90}];
   ws['!freeze'] = { xSplit: 0, ySplit: 1 };
-  ws['!autofilter'] = { ref: `A1:P${summaryRows.length}` };
+  ws['!autofilter'] = { ref: `A1:R${summaryRows.length}` };
   XLSX.utils.book_append_sheet(wb, ws, 'Bang diem chinh thuc');
   const audit = XLSX.utils.aoa_to_sheet(auditRows);
-  audit['!cols'] = [{wch:14},{wch:10},{wch:12},{wch:12},{wch:9},{wch:16},{wch:20},{wch:18},{wch:12},{wch:22},{wch:55},{wch:22}];
+  audit['!cols'] = [{wch:14},{wch:10},{wch:12},{wch:12},{wch:9},{wch:16},{wch:20},{wch:18},{wch:12},{wch:22},{wch:80},{wch:22}];
   audit['!freeze'] = { xSplit: 0, ySplit: 1 };
   if (auditRows.length > 1) audit['!autofilter'] = { ref: `A1:L${auditRows.length}` };
   XLSX.utils.book_append_sheet(wb, audit, 'Nhat ky AI');
+  const pendingTotal = sourceRecords.reduce((sum, record) => sum + getAiReviewCasesForRecord(record).filter(item => !['ACCEPTED','MANUAL'].includes(item.reviewStatus)).length, 0);
+  const unscoredTotal = sourceRecords.filter(record => record.score == null).length;
   const info = XLSX.utils.aoa_to_sheet([
     ['THÔNG TIN BẢNG ĐIỂM CHÍNH THỨC'],
     ['Phiên', sessionName(getSelectedResultSessionId())],
     ['Phạm vi', currentScopeLabel()],
     ['Ngày xuất', new Date().toLocaleString('vi-VN')],
+    ['Trạng thái hậu kiểm AI', pendingTotal ? `Còn ${pendingTotal} trường hợp AI chưa hoàn tất. File vẫn được xuất theo yêu cầu; các mục tồn đọng được liệt kê trong sheet Nhat ky AI.` : 'Các trường hợp AI trong phạm vi đã hoàn tất hoặc không có trường hợp nghi ngờ.'],
+    ['Trạng thái điểm', unscoredTotal ? `${unscoredTotal} phiếu chưa có điểm; xem cột Trạng thái bảng điểm và sheet Nhật ký AI.` : 'Các phiếu trong phạm vi đều có điểm hiện tại.'],
     ['Nguyên tắc', 'OpenCV chấm toàn bộ phiếu; Gemini chỉ xem lại các ô/câu được đánh dấu nghi ngờ. Điểm được tính lại bằng công thức Chấm TN hiện hành.'],
-    ['Ghi chú AI', 'Cột Ghi chú AI trong sheet Bang diem chinh thuc nêu rõ bài/câu đã được AI hoặc giáo viên điều chỉnh. Sheet Nhat ky AI lưu đáp án ban đầu, kết luận, độ tin cậy và lý do.'],
+    ['Lưu ý sử dụng', 'Nếu AI chưa xử lý hết, điểm trong file là điểm hiện tại từ OpenCV hoặc để trống nếu chưa xác định được mã đề. Không coi các mục Chờ AI/Lỗi API/Cần rà soát là đã được AI xác nhận.'],
     ['Riêng tư', 'Chỉ gửi ảnh crop các vùng nghi ngờ. Crop SBD/mã đề chỉ được gửi khi giáo viên bật tùy chọn riêng trong Cài đặt; không gửi toàn bộ phiếu, họ tên hoặc đáp án chuẩn.']
   ]);
-  info['!cols'] = [{wch:24},{wch:120}];
+  info['!cols'] = [{wch:28},{wch:130}];
   XLSX.utils.book_append_sheet(wb, info, 'Thong tin');
   XLSX.writeFile(wb, `Bang_diem_CHINH_THUC_${currentScopeLabel()}_${new Date().toISOString().slice(0,10)}.xlsx`);
-  toast('Đã xuất Excel bảng điểm chính thức kèm ghi chú và nhật ký AI.');
+  toast(`Đã xuất Excel bảng điểm chính thức · còn ${pendingTotal} mục AI chưa hoàn tất${unscoredTotal ? ` · ${unscoredTotal} phiếu chưa có điểm` : ''}.`, 7000);
 }
 
 function workbookRows(sourceRecords = getScopedRecords()) {
@@ -4640,10 +4702,102 @@ function getAiSelectedRecords(sourceRecords = getScopedRecords()) {
   return sourceRecords.filter(record => getAiReviewCasesForRecord(record).length > 0);
 }
 
-async function addAiReviewPdfHeader(sourceBlob, record) {
+function aiPdfPartShortLabel(item) {
+  if (item.part === 'p1') return `P.I C${item.questionNumber}`;
+  if (item.part === 'p2') return `P.II C${item.questionNumber}${item.subLabel || ''}`;
+  if (item.part === 'p3') return `P.III C${item.questionNumber}.C${item.columnNumber}`;
+  if (item.part === 'identitySbd') return `SBD.C${item.columnNumber}`;
+  return `MÃ ĐỀ.C${item.columnNumber}`;
+}
+
+function aiPdfValueText(item, value) {
+  if (value == null || value === '') return 'trống';
+  if (item.part === 'p2') return value === 'DUNG' ? 'Đ' : value === 'SAI' ? 'S' : String(value);
+  return String(value);
+}
+
+function aiPdfAnnotationText(item) {
+  const location = aiPdfPartShortLabel(item);
+  const accepted = ['ACCEPTED', 'MANUAL'].includes(item.reviewStatus);
+  const before = aiPdfValueText(item, item.originalValue ?? item.opencvValue ?? null);
+  const afterValue = item.resolvedValue ?? item.aiValue ?? (item.reviewStatus === 'ACCEPTED' ? item.opencvValue : null);
+  const after = aiPdfValueText(item, afterValue);
+  if (accepted && item.changed) return `${location}: ${before} → ${after}${item.teacherAction ? ' (GV)' : ' (AI)'}`;
+  if (accepted) return `${location}: ${item.reviewStatus === 'MANUAL' ? 'GV xác nhận' : 'AI giữ'} ${after}`;
+  if (item.reviewStatus === 'ERROR') return `${location}: LỖI API`;
+  if (item.reviewStatus === 'UNRESOLVED') return `${location}: CẦN RÀ SOÁT`;
+  return `${location}: CHỜ AI`;
+}
+
+function drawAiReviewAnnotations(ctx, record, imageWidth, imageHeight, yOffset, geometryScale, pageImageTop = 0) {
+  const cases = getAiReviewCasesForRecord(record);
+  const pageScale = imageWidth / 1400;
+  const lineWidth = Math.max(2, 2.2 * pageScale);
+  const fontSize = Math.max(10, 12 * pageScale);
+  for (const item of cases) {
+    const rect = item?.rect;
+    if (!rect || ![rect.x, rect.y, rect.width, rect.height].every(value => Number.isFinite(Number(value)))) continue;
+    let x = Number(rect.x) * geometryScale;
+    let y = Number(rect.y) * geometryScale + yOffset;
+    let w = Number(rect.width) * geometryScale;
+    let h = Number(rect.height) * geometryScale;
+    x = Math.max(1, Math.min(imageWidth - 2, x));
+    const pageImageBottom = pageImageTop + imageHeight - 2;
+    y = Math.max(yOffset + 1, Math.min(pageImageBottom, y));
+    w = Math.max(2, Math.min(imageWidth - x - 1, w));
+    h = Math.max(2, Math.min(pageImageBottom - y, h));
+    if (w < 2 || h < 2) continue;
+
+    const accepted = ['ACCEPTED', 'MANUAL'].includes(item.reviewStatus);
+    const changed = accepted && !!item.changed;
+    const color = item.reviewStatus === 'MANUAL' ? '#7c3aed'
+      : item.reviewStatus === 'ERROR' || item.reviewStatus === 'UNRESOLVED' ? '#d97706'
+        : item.reviewStatus === 'ACCEPTED' ? (changed ? '#15803d' : '#2563eb') : '#d97706';
+
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lineWidth;
+    ctx.globalAlpha = 0.92;
+    ctx.setLineDash(item.reviewStatus === 'ACCEPTED' ? [] : [6 * pageScale, 4 * pageScale]);
+    ctx.strokeRect(x, y, w, h);
+    ctx.globalAlpha = 0.055;
+    ctx.fillStyle = color;
+    ctx.fillRect(x, y, w, h);
+    ctx.setLineDash([]);
+
+    const label = aiPdfAnnotationText(item);
+    ctx.font = `700 ${fontSize}px Arial, sans-serif`;
+    const padX = 6 * pageScale, padY = 4 * pageScale;
+    const badgeHeight = fontSize + padY * 2;
+    const badgeWidth = Math.min(imageWidth - 16, ctx.measureText(label).width + padX * 2);
+    let badgeX = Math.max(8, Math.min(imageWidth - badgeWidth - 8, x));
+    // rects include a small safety margin around the bubbles; put the text in
+    // that margin, immediately adjacent to the exact region that AI inspected.
+    let badgeY = y + Math.max(1, 2 * pageScale);
+    if (badgeY + badgeHeight > y + h) badgeY = Math.max(yOffset + 1, y - badgeHeight - 2);
+    ctx.globalAlpha = 0.96;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(badgeX, badgeY, badgeWidth, badgeHeight);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = Math.max(1, pageScale);
+    ctx.strokeRect(badgeX, badgeY, badgeWidth, badgeHeight);
+    ctx.fillStyle = color;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    // Clip long labels to the available badge width; the full explanation is
+    // still present in the PDF page header and Excel audit sheet.
+    ctx.save();
+    ctx.beginPath(); ctx.rect(badgeX + padX, badgeY, Math.max(1, badgeWidth - padX * 2), badgeHeight); ctx.clip();
+    ctx.fillText(label, badgeX + padX, badgeY + badgeHeight / 2);
+    ctx.restore();
+    ctx.restore();
+  }
+}
+
+async function addAiReviewPdfHeader(sourceBlob, record, geometryWidth = 1400) {
   const bitmap = await createImageBitmap(sourceBlob);
   try {
-    const headerHeight = 136;
+    const headerHeight = 150;
     const canvas = document.createElement('canvas');
     canvas.width = bitmap.width;
     canvas.height = bitmap.height + headerHeight;
@@ -4654,37 +4808,47 @@ async function addAiReviewPdfHeader(sourceBlob, record) {
     const bodySize = Math.max(13, Math.round(bitmap.width * 0.012));
     ctx.fillStyle = '#142c4e';
     ctx.font = `700 ${titleSize}px Arial, sans-serif`;
-    ctx.fillText('CHAM TN - PHIEU DA CHON HAU KIEM AI', 24, 34, canvas.width - 48);
+    ctx.fillText('CHẤM TN - PHIẾU ĐÃ CHỌN HẬU KIỂM AI', 24, 34, canvas.width - 48);
     const cases = getAiReviewCasesForRecord(record);
     const accepted = cases.filter(item => ['ACCEPTED', 'MANUAL'].includes(item.reviewStatus)).length;
     const changedItems = cases.filter(item => item.changed && ['ACCEPTED', 'MANUAL'].includes(item.reviewStatus));
     const unresolved = cases.length - accepted;
-    const status = !cases.length ? 'Khong co crop AI'
-      : unresolved ? `Con ra soat ${unresolved}/${cases.length}` : `Da xu ly ${accepted}/${cases.length}`;
-    const line = `SBD: ${record.sbd || 'Chua ro'}    Ma de: ${record.examCode || 'Chua ro'}    Diem: ${record.score == null ? 'Chua tinh' : Number(record.score).toFixed(2)}    AI: ${status}`;
+    const status = !cases.length ? 'Không có crop AI'
+      : unresolved ? `Còn rà soát ${unresolved}/${cases.length}` : `Đã xử lý ${accepted}/${cases.length}`;
+    const line = `SBD: ${record.sbd || 'Chưa rõ'}    Mã đề: ${record.examCode || 'Chưa rõ'}    Điểm: ${record.score == null ? 'Chưa tính' : Number(record.score).toFixed(2)}    AI: ${status}`;
     ctx.fillStyle = '#334155';
     ctx.font = `500 ${bodySize}px Arial, sans-serif`;
     ctx.fillText(line, 24, 67, canvas.width - 48);
     const changeText = changedItems.length
-      ? `AI thay doi: ${changedItems.map(item => {
-          const part = item.part === 'p1' ? `P.I C${item.questionNumber}`
-            : item.part === 'p2' ? `P.II C${item.questionNumber}${item.subLabel || ''}`
-              : item.part === 'p3' ? `P.III C${item.questionNumber} cot ${item.columnNumber}`
-                : item.part === 'identitySbd' ? `SBD cot ${item.columnNumber}` : `Ma de cot ${item.columnNumber}`;
-          return `${part} ${item.originalValue ?? '?'}>${item.resolvedValue ?? item.aiValue ?? '?'}`;
-        }).slice(0, 5).join('; ') + (changedItems.length > 5 ? `; +${changedItems.length - 5} thay doi khac` : '')}`
-      : 'AI khong thay doi dap an trong cac truong hop da duoc xac nhan.';
+      ? `AI/GV thay đổi ${changedItems.map(item => {
+          const part = item.part === 'p1' ? `I-C${item.questionNumber}`
+            : item.part === 'p2' ? `II-C${item.questionNumber}${item.subLabel || ''}`
+              : item.part === 'p3' ? `III-C${item.questionNumber}.C${item.columnNumber}`
+                : item.part === 'identitySbd' ? `SBD-C${item.columnNumber}` : `MĐ-C${item.columnNumber}`;
+          return `${part} ${aiPdfValueText(item, item.originalValue ?? item.opencvValue)}→${aiPdfValueText(item, item.resolvedValue ?? item.aiValue)}`;
+        }).slice(0, 5).join('; ') + (changedItems.length > 5 ? `; +${changedItems.length - 5} thay đổi khác` : '')}`
+      : 'Không có đáp án được AI/GV thay đổi trong các trường hợp đã xác nhận.';
     ctx.fillStyle = changedItems.length ? '#166534' : '#64748b';
     ctx.font = `600 ${Math.max(12, Math.round(bitmap.width * 0.0105))}px Arial, sans-serif`;
     ctx.fillText(changeText, 24, 99, canvas.width - 48);
+    ctx.fillStyle = '#475569';
+    ctx.font = `500 ${Math.max(11, Math.round(bitmap.width * 0.0085))}px Arial, sans-serif`;
+    ctx.fillText('Viền xanh lá: AI thay đổi; xanh dương: AI giữ; tím: GV rà soát; cam: còn chờ/lỗi.', 24, 126, canvas.width - 48);
     ctx.strokeStyle = '#dbe3ee'; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.moveTo(24, 119); ctx.lineTo(canvas.width - 24, 119); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(24, 139); ctx.lineTo(canvas.width - 24, 139); ctx.stroke();
     ctx.drawImage(bitmap, 0, headerHeight);
+
+    const formType = record.formType || getRecordSession(record)?.formType || 'BGD-TVL';
+    const scoreBannerOffset = isHTKFormType(formType) ? 124 * (bitmap.width / 1100) : 0;
+    const geoScale = bitmap.width / Math.max(1, Number(geometryWidth) || 1400);
+    drawAiReviewAnnotations(ctx, record, bitmap.width, bitmap.height, headerHeight + scoreBannerOffset, geoScale, headerHeight);
+
     const blob = await new Promise((resolve, reject) => canvas.toBlob(value => value ? resolve(value) : reject(new Error('Không mã hóa được trang PDF AI.')), 'image/jpeg', 0.93));
     if (!blob) throw new Error('Không tạo được ảnh trang PDF AI.');
     return blob;
   } finally { bitmap.close?.(); }
 }
+
 async function exportAiReviewPapersPdf() {
   const button = $('exportAiReviewPdfBtn');
   const exportRecords = getAiSelectedRecords();
@@ -4698,14 +4862,20 @@ async function exportAiReviewPapersPdf() {
     for (let index = 0; index < exportRecords.length; index++) {
       const record = exportRecords[index];
       const image = await getImage(record.id);
-      // Use the clean rectified image, not the original OpenCV overlay: AI may
-      // have changed an answer after the overlay was first drawn. The page
-      // header records AI status and changed answers, and the current score is
-      // freshly overlaid below.
-      const source = image?.warped || image?.original || image?.overlay;
+      // Use the image already marked by OpenCV as the PDF base. The score
+      // summary is refreshed and AI callouts are then drawn over the exact crop
+      // rectangles; the original IndexedDB blobs remain untouched.
+      const source = image?.overlay || image?.warped || image?.original;
       if (!source) { missing++; continue; }
+      let geometryWidth = 1400;
+      try {
+        const geometryBlob = image?.warped || source;
+        const geometryBitmap = await createImageBitmap(geometryBlob);
+        geometryWidth = geometryBitmap.width || geometryWidth;
+        geometryBitmap.close?.();
+      } catch (_) { /* fall back to the current 1400px warped coordinate width */ }
       const scoredBlob = await addScoreSummaryOverlay(source, record);
-      const pageBlob = await addAiReviewPdfHeader(scoredBlob || source, record);
+      const pageBlob = await addAiReviewPdfHeader(scoredBlob || source, record, geometryWidth);
       pages.push(await imageBlobToPdfJpeg(pageBlob, 0.93));
       if (button) button.textContent = `Đang tạo PDF ${index + 1}/${exportRecords.length}…`;
       if ((index + 1) % 4 === 0) await new Promise(resolve => setTimeout(resolve, 0));
@@ -4714,7 +4884,7 @@ async function exportAiReviewPapersPdf() {
     const pdfBlob = buildMarkedImagesPdf(pages);
     const date = new Date().toISOString().slice(0, 10);
     downloadBlob(pdfBlob, `Phieu_da_chon_AI_${currentScopeLabel()}_${date}.pdf`);
-    toast(`Đã xuất PDF ${pages.length}/${exportRecords.length} phiếu được chọn hậu kiểm AI${missing ? ` · thiếu ảnh ${missing} phiếu` : ''}.`);
+    toast(`Đã xuất PDF ${pages.length}/${exportRecords.length} phiếu hậu kiểm AI, có đánh dấu trực tiếp vị trí AI đã kiểm tra${missing ? ` · thiếu ảnh ${missing} phiếu` : ''}.`);
   } catch (error) {
     console.error(error);
     toast(`Không xuất được PDF phiếu AI: ${error?.message || 'Lỗi không xác định'}`, 8000);

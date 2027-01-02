@@ -1,4 +1,4 @@
-/* Gemini AI post-scan review UI — V.1.1.063. Presentation only. */
+/* Gemini AI post-scan review UI — V.1.1.064. Presentation only. */
 .gemini-settings-panel,
 .ai-review-panel {
   border: 1px solid rgba(92, 115, 149, .18);
@@ -63,7 +63,7 @@
 .gemini-identity-consent small { color:#64748b; font-size:.78rem; line-height:1.45; }
 
 
-/* Gemini API diagnostics — V.1.1.063 */
+/* Gemini API diagnostics — V.1.1.064 */
 .ai-review-error-details {
   margin-top: 12px; border: 1px solid #fecaca; border-radius: 12px;
   background: #fffafa; color: #7f1d1d; overflow: hidden;
