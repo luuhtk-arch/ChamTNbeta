@@ -1,4 +1,4 @@
-# Chấm TN V.1.1.061
+# Chấm TN V.1.1.063
 
 ## Mở rộng AI hậu kiểm sau khi OpenCV chấm xong
 
@@ -45,7 +45,7 @@ File có sheet **Bảng điểm chính thức**, **Nhật ký AI** và **Thông 
 - Sửa `response_format` theo public Gemini API Interactions `v1beta`: dùng một object `{type, mime_type, schema}` thay vì array.
 - Nút kiểm tra kết nối gửi một yêu cầu Interactions JSON nhỏ, không chỉ kiểm tra metadata mô hình.
 - Khi lỗi, mục Kết quả hiển thị chi tiết theo từng vùng: nhóm lỗi, mã HTTP, thông điệp Google, request ID (nếu có) và trạng thái có thể thử lại.
-- Tự thử lại tối đa 2 lần bổ sung chỉ với lỗi mạng/timeout/408/429/5xx, dùng exponential backoff + jitter và tôn trọng Retry-After trong giới hạn 30 giây.
+- Tự thử lại tối đa 2 lần bổ sung chỉ với lỗi mạng/timeout/408/429/5xx, dùng exponential backoff + jitter và tôn trọng Retry-After trong giới hạn 60 giây.
 - Lỗi 400/401/403/404 không tự thử lại; sau khi sửa cấu hình/API Key/quyền, giáo viên có thể bấm nút để gửi lại các mục ERROR. Mục đã ACCEPTED không bị gửi lại.
 
 ## Những phần giữ nguyên
@@ -60,7 +60,7 @@ File có sheet **Bảng điểm chính thức**, **Nhật ký AI** và **Thông 
 ## Triển khai
 
 1. Sao lưu website hiện tại.
-2. Giải nén và tải toàn bộ nội dung V.1.1.061 lên hosting tĩnh.
+2. Giải nén và tải toàn bộ nội dung V.1.1.063 lên hosting tĩnh.
 3. Nếu đã cấu hình Cloudflare thống kê, giữ endpoint thật trong `usage-stats-config.js`; gói phát hành để trống endpoint mặc định.
 4. Mở lại PWA để nhận cache mới.
 5. Thử AI trên một nhóm phiếu thực tế, đối chiếu với giáo viên trước khi xuất điểm chính thức.
@@ -72,3 +72,23 @@ File có sheet **Bảng điểm chính thức**, **Nhật ký AI** và **Thông 
 - Giữ lại hai header cần thiết: `Content-Type` và `x-goog-api-key`.
 - Không cần thay API Key chỉ vì lỗi CORS này. Sau khi cập nhật, tải lại trang/PWA để nhận `app.js` và Service Worker mới, rồi bấm **Kiểm tra kết nối**.
 - Nếu vẫn xuất hiện `Failed to fetch`, kiểm tra DevTools → Network xem request `OPTIONS` có bị mạng/trình duyệt/extension chặn hay không; khi đó cần phân biệt lỗi CORS còn lại với mất kết nối Internet hoặc DNS.
+
+
+## Chuyển sang Gemini 3.5 Flash-Lite ở V.1.1.062
+
+- Mô hình hậu kiểm mặc định: `gemini-3.5-flash-lite`; dùng `thinking_level: minimal` cho tác vụ phân loại dấu tô và trích xuất JSON.
+- Tất cả yêu cầu Gemini được xếp hàng tuần tự, tối đa một request đang chạy, với khoảng cách tối thiểu 4,2 giây giữa thời điểm bắt đầu các request. Điều này làm AI hậu kiểm chậm hơn khi có nhiều crop nhưng giúp tránh tăng đột biến RPM; không ảnh hưởng tốc độ OpenCV/camera.
+- Lỗi HTTP 429 dùng backoff dài hơn (5 giây, sau đó 10 giây, có jitter), có tôn trọng `Retry-After`/`google.rpc.RetryInfo` nếu máy chủ trả về.
+- Nếu máy chủ yêu cầu chờ trên 60 giây, không giữ giao diện chờ lâu; mục được đánh dấu lỗi có thể thử lại thủ công sau.
+- Không tự thử lại lỗi cấu hình/xác thực 400/401/403/404.
+- Lưu ý: model khác có quota riêng nhưng không loại bỏ RPM/TPM/RPD hoặc giới hạn chi tiêu của project. Nếu vẫn HTTP 429 sau khi đổi model, kiểm tra quota tương ứng với project và model trong AI Studio.
+
+
+## Gom lô Gemini theo 5 nhóm và xuất PDF phiếu AI ở V.1.1.063
+
+- Xếp riêng 5 nhóm SBD, mã đề, Phần I, Phần II, Phần III; nhóm không có trường hợp nghi ngờ được bỏ qua.
+- Mỗi request chứa tối đa 5 ảnh crop cùng nhóm. Các request vẫn gửi tuần tự theo hàng đợi có kiểm soát tốc độ.
+- Mỗi crop có CASE_ID; kết quả Gemini được ánh xạ trở lại đúng câu/cột. Nếu thiếu một CASE_ID hoặc phản hồi sai cấu trúc, chỉ crop đó chuyển lỗi; các crop hợp lệ khác trong lô vẫn được áp dụng.
+- Lần bấm thử lại chỉ gom các mục PENDING/ERROR, không gửi lại crop đã AI xác nhận.
+- Bổ sung nút **Xuất PDF phiếu đã chọn AI**: xuất mọi phiếu trong phạm vi phiên/phòng/lớp đang chọn có ít nhất một trường hợp trong hàng đợi AI. Mỗi trang có SBD, mã đề, điểm, trạng thái hậu kiểm và tóm tắt thay đổi AI. PDF dùng ảnh đã căn chỉnh sạch rồi vẽ lại điểm hiện tại để tránh hiển thị vòng đánh dấu OpenCV cũ sau khi AI sửa đáp án.
+- Không thay đổi OpenCV, `scanner.worker.js`, `scoreRecord()` hoặc công thức tính điểm.

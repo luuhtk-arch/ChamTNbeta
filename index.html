@@ -12,21 +12,21 @@
   <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32.png">
   <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
   <meta name="description" content="Ứng dụng chấm phiếu trắc nghiệm bằng camera, hỗ trợ phiếu BGD-TVL và BGD-HTK.">
-  <title>Chấm TN · V.1.1.061</title>
-  <link rel="stylesheet" href="styles.css?v=1.1.061">
-  <link rel="stylesheet" href="theme-v1.1.058.css?v=1.1.061">
-  <link rel="stylesheet" href="ai-review.css?v=1.1.061">
+  <title>Chấm TN · V.1.1.063</title>
+  <link rel="stylesheet" href="styles.css?v=1.1.063">
+  <link rel="stylesheet" href="theme-v1.1.058.css?v=1.1.063">
+  <link rel="stylesheet" href="ai-review.css?v=1.1.063">
   <script defer src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
-  <script defer src="usage-stats-config.js?v=1.1.061"></script>
-  <script defer src="usage-stats.js?v=1.1.061"></script>
-  <script defer src="app.js?v=1.1.061"></script>
+  <script defer src="usage-stats-config.js?v=1.1.063"></script>
+  <script defer src="usage-stats.js?v=1.1.063"></script>
+  <script defer src="app.js?v=1.1.063"></script>
 </head>
 <body>
   <header class="topbar">
     <a class="brand" href="#" aria-label="Chấm TN">
       <span class="brand-mark"><img src="assets/icon-192.png" alt="Logo Chấm TN" width="42" height="42"></span>
-      <span><b>Chấm TN <i class="version-badge">V.1.1.061</i></b><small>Copyright @ by TVL</small></span>
+      <span><b>Chấm TN <i class="version-badge">V.1.1.063</i></b><small>Copyright @ by TVL</small></span>
     </a>
     <div class="topbar-right">
       <span class="privacy-pill" title="OpenCV xử lý trên thiết bị; Gemini chỉ nhận ảnh crop khi giáo viên chủ động yêu cầu."><i></i> OpenCV tại máy · AI tùy chọn</span>
@@ -227,7 +227,7 @@
       </div>
       <section class="panel ai-review-panel" aria-labelledby="aiReviewTitle">
         <div class="ai-review-top">
-          <div><div class="panel-kicker">LƯỢT KIỂM TRA THỨ HAI</div><h3 id="aiReviewTitle">Kiểm tra các trường hợp nghi ngờ bằng AI</h3><p>Chỉ gửi ảnh crop của câu/ô có vấn đề từ ảnh đã căn chỉnh. Crop SBD/mã đề chỉ gửi khi bật tùy chọn riêng trong Cài đặt. Không gửi toàn bộ phiếu, họ tên hay đáp án chuẩn.</p></div>
+          <div><div class="panel-kicker">LƯỢT KIỂM TRA THỨ HAI</div><h3 id="aiReviewTitle">Kiểm tra các trường hợp nghi ngờ bằng AI</h3><p>Các crop được gom theo 5 nhóm SBD, mã đề, Phần I, II, III; tối đa 5 crop trong một yêu cầu để giảm số lần gọi API. Chỉ gửi ảnh crop từ ảnh đã căn chỉnh. Crop SBD/mã đề chỉ gửi khi bật tùy chọn riêng trong Cài đặt. Không gửi toàn bộ phiếu, họ tên hay đáp án chuẩn.</p></div>
           <span class="ai-review-icon" aria-hidden="true">✦</span>
         </div>
         <div class="ai-review-status-row">
@@ -240,9 +240,10 @@
         </details>
         <div class="ai-review-actions">
           <button id="aiReviewBtn" class="button button-primary" type="button" disabled>✦ Kiểm tra lại bằng AI</button>
+          <button id="exportAiReviewPdfBtn" class="button button-quiet" type="button" disabled>↓ Xuất PDF phiếu đã chọn AI</button>
           <button id="exportOfficialExcelBtn" class="button button-success" type="button" disabled>↓ Xuất Excel bảng điểm chính thức</button>
         </div>
-        <small class="ai-review-footnote">Bài chỉ được đưa vào bảng điểm chính thức khi các trường hợp nghi ngờ đã được AI xác nhận hoặc giáo viên rà soát thủ công. File Excel có sheet bảng điểm và nhật ký thay đổi AI.</small>
+        <small class="ai-review-footnote">Bài chỉ được đưa vào bảng điểm chính thức khi các trường hợp nghi ngờ đã được AI xác nhận hoặc giáo viên rà soát thủ công. File Excel có sheet bảng điểm và nhật ký thay đổi AI. Nút PDF xuất tất cả phiếu có trường hợp được chọn hậu kiểm AI trong phiên/phòng/lớp đang lọc.</small>
       </section>
       <div class="panel results-panel">
         <div class="results-toolbar"><div><div class="panel-kicker">DANH SÁCH BÀI CHẤM</div><h3>Kết quả từng thí sinh</h3></div><div class="result-actions"><input id="resultSearch" class="control search-control" type="search" placeholder="Tìm SBD / mã đề / phòng / lớp"><label class="scope-field"><span>1. Chọn phiên</span><select id="resultSessionSelect" class="control scope-control result-session-control" aria-label="Bước 1: Chọn phiên làm việc"><option value="">Chọn phiên làm việc</option></select></label><label class="scope-field"><span>2. Chọn phòng hoặc lớp</span><select id="resultGroupSelect" class="control scope-control result-group-control" aria-label="Bước 2: Chọn phòng hoặc lớp" disabled><option value="__all__">Tất cả phòng/lớp trong phiên</option></select></label><button id="exportExcelBtn" class="button button-primary" type="button">↓ Xuất Excel</button><button id="exportRosterExcelBtn" class="button button-quiet" type="button">↓ Xuất theo Họ và tên, SBD</button><button id="exportImagesBtn" class="button button-quiet" type="button">↓ Xuất bộ ảnh</button><button id="exportPdfBtn" class="button button-primary" type="button">↓ Xuất PDF ảnh đã chấm</button></div></div>

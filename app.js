@@ -17,11 +17,18 @@ const STORE_KEY = 'omr_teacher_app_v1';
 const SCAN_SBD_PREF_KEY = 'cham_tn_scan_sbd_required_v1';
 const GEMINI_API_KEY_STORAGE_KEY = 'gemini_api_key';
 const GEMINI_IDENTITY_CONSENT_KEY = 'gemini_include_identity_crops_v1';
-const GEMINI_MODEL = 'gemini-3.8-flash';
+const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const GEMINI_API_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
 const AI_ACCEPT_CONFIDENCE = 0.94;
 const GEMINI_MAX_AUTO_RETRIES = 2;
 const GEMINI_REQUEST_TIMEOUT_MS = 45000;
+// Conservative per-project pacing to reduce RPM spikes on lower Gemini API tiers.
+const GEMINI_MIN_REQUEST_INTERVAL_MS = 4200;
+const GEMINI_BATCH_SIZE = 5;
+const GEMINI_REVIEW_GROUP_ORDER = ['identitySbd', 'identityCode', 'p1', 'p2', 'p3'];
+const GEMINI_REVIEW_GROUP_LABELS = { identitySbd: 'SBD', identityCode: 'Mã đề', p1: 'Phần I', p2: 'Phần II', p3: 'Phần III' };
+let geminiRequestQueue = Promise.resolve();
+let geminiLastRequestStartedAt = 0;
 let aiReviewRunning = false;
 const FORM_TYPES = { 'BGD-HTK-NEW': 'Phiếu BGD-HTK (mẫu mới)', 'BGD-HTK': 'Phiếu BGD-HTK (mẫu cũ)', 'BGD-TVL': 'Phiếu BGD-TVL' };
 const isHTKFormType = value => String(value || '').startsWith('BGD-HTK');
@@ -3418,6 +3425,19 @@ function classifyGeminiHttpError(status) {
   return { category: 'HTTP_ERROR', retryable: status >= 500, label: `Lỗi HTTP ${status}` };
 }
 
+function parseRetryInfoFromPayload(payload) {
+  const details = payload?.error?.details;
+  if (!Array.isArray(details)) return 0;
+  for (const detail of details) {
+    const type = String(detail?.['@type'] || detail?.type || '');
+    if (!/RetryInfo$/i.test(type)) continue;
+    const raw = String(detail?.retryDelay || detail?.retry_delay || '');
+    const match = raw.match(/^(\d+(?:\.\d+)?)s$/i);
+    if (match) return Math.max(0, Number(match[1]) * 1000);
+  }
+  return 0;
+}
+
 function makeGeminiHttpError(response, payload) {
   const status = response?.status || 0;
   const classification = classifyGeminiHttpError(status);
@@ -3426,7 +3446,7 @@ function makeGeminiHttpError(response, payload) {
   const rawMessage = typeof apiError.message === 'string' ? apiError.message
     : (typeof payload?.message === 'string' ? payload.message : 'Không có thông báo chi tiết từ máy chủ.');
   const requestId = getGeminiRequestId(response?.headers);
-  const retryAfterMs = parseRetryAfterMs(response?.headers);
+  const retryAfterMs = Math.max(parseRetryAfterMs(response?.headers), parseRetryInfoFromPayload(payload));
   const detail = `${classification.label}${apiStatus ? ` · ${apiStatus}` : ''}: ${rawMessage}`;
   return new GeminiApiError(detail, {
     httpStatus: status, apiStatus, category: classification.category,
@@ -3455,7 +3475,21 @@ function getGeminiOutputText(payload) {
   return '';
 }
 
+async function acquireGeminiRequestSlot() {
+  const scheduled = geminiRequestQueue.then(async () => {
+    const elapsed = Date.now() - geminiLastRequestStartedAt;
+    const waitMs = Math.max(0, GEMINI_MIN_REQUEST_INTERVAL_MS - elapsed);
+    if (waitMs > 0) await sleep(waitMs);
+    geminiLastRequestStartedAt = Date.now();
+  });
+  // Keep the queue usable even if a prior scheduler task ever rejects.
+  geminiRequestQueue = scheduled.catch(() => {});
+  return scheduled;
+}
+
 async function callGeminiInteractions(apiKey, requestBody) {
+  // All requests (including the connection test) share one paced queue.
+  await acquireGeminiRequestSlot();
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), GEMINI_REQUEST_TIMEOUT_MS);
   try {
@@ -3527,11 +3561,13 @@ function geminiErrorCategoryLabel(category) {
 }
 
 function geminiRetryDelayMs(error, retryIndex) {
-  const exponential = Math.min(12000, 1000 * (2 ** retryIndex));
-  const jittered = Math.round(exponential * (0.8 + Math.random() * 0.4));
-  // Respect Retry-After when it is reasonable; a request asking for more than
-  // 30 seconds is left for an explicit user retry rather than blocking the UI.
-  if (error?.retryAfterMs > 0) return error.retryAfterMs <= 30000 ? Math.max(jittered, error.retryAfterMs) : 0;
+  // 429 receives a longer cooldown; other transient failures use a shorter backoff.
+  const base = error?.httpStatus === 429 ? 5000 : 1000;
+  const exponential = Math.min(60000, base * (2 ** retryIndex));
+  const jittered = Math.round(exponential * (0.85 + Math.random() * 0.3));
+  // Respect the provider's Retry-After / google.rpc.RetryInfo value. Long waits
+  // are left to the teacher's manual retry so the UI is never held indefinitely.
+  if (error?.retryAfterMs > 0) return error.retryAfterMs <= 60000 ? Math.max(jittered, error.retryAfterMs) : 0;
   return jittered;
 }
 
@@ -3571,7 +3607,7 @@ async function testGeminiApiKey() {
       model: GEMINI_MODEL,
       store: false,
       input: 'Chỉ trả về JSON theo schema với ok=true.',
-      generation_config: { thinking_level: 'low' },
+      generation_config: { thinking_level: 'minimal' },
       response_format: { type: 'text', mime_type: 'application/json', schema }
     });
     const output = getGeminiOutputText(payload);
@@ -3616,9 +3652,16 @@ function getAiReviewSummary(sourceRecords = getScopedRecords()) {
 function updateAiReviewPanel() {
   const scoped = getScopedRecords();
   const summary = getAiReviewSummary(scoped);
+  const groupCounts = Object.fromEntries(GEMINI_REVIEW_GROUP_ORDER.map(part => [part, 0]));
+  for (const record of scoped) for (const item of getAiReviewCasesForRecord(record)) {
+    if (Object.prototype.hasOwnProperty.call(groupCounts, item.part)) groupCounts[item.part]++;
+  }
+  const groupText = GEMINI_REVIEW_GROUP_ORDER.filter(part => groupCounts[part] > 0)
+    .map(part => `${GEMINI_REVIEW_GROUP_LABELS[part]} ${groupCounts[part]}`).join(' · ');
   const label = $('aiReviewSummary');
   const btn = $('aiReviewBtn');
   const official = $('exportOfficialExcelBtn');
+  const aiPdf = $('exportAiReviewPdfBtn');
   const keyReady = !!getGeminiApiKey();
   if (label) {
     if (!scoped.length) label.textContent = 'Chọn phiên và phòng/lớp để xem các trường hợp cần AI kiểm tra.';
@@ -3626,13 +3669,18 @@ function updateAiReviewPanel() {
       ? `Không có câu/ô nghi ngờ trong ${scoped.length} phiếu. Đã đủ điều kiện xuất bảng điểm chính thức.`
       : `Không có câu/ô cần AI, nhưng vẫn còn phiếu chưa đủ điều kiện xuất chính thức (điểm, SBD/mã đề hoặc đáp án).`;
     else if (aiReviewRunning) label.textContent = `Đang kiểm tra AI · đã xử lý ${summary.accepted + summary.unresolved}/${summary.total} trường hợp · thay đổi ${summary.changed}.`;
-    else label.textContent = `Có ${summary.total} vùng cần kiểm tra · ${summary.missingMarks} vùng có thể bị bỏ sót dấu tô · ${summary.identity} cột SBD/mã đề${summary.identity && !isGeminiIdentityCropEnabled() ? ' (đang tắt gửi định danh trong Cài đặt)' : ''} · đã xử lý ${summary.accepted}/${summary.total} · AI thay đổi ${summary.changed} · còn rà soát ${summary.pending + summary.unresolved} (${summary.errors} lỗi gọi API/ảnh).`;
+    else label.textContent = `Có ${summary.total} vùng cần kiểm tra (${groupText}) · ${summary.missingMarks} vùng có thể bị bỏ sót dấu tô · ${summary.identity} cột SBD/mã đề${summary.identity && !isGeminiIdentityCropEnabled() ? ' (đang tắt gửi định danh trong Cài đặt)' : ''} · đã xử lý ${summary.accepted}/${summary.total} · AI thay đổi ${summary.changed} · còn rà soát ${summary.pending + summary.unresolved} (${summary.errors} lỗi gọi API/ảnh).`;
   }
   if (btn) {
     btn.disabled = aiReviewRunning || !scoped.length || !summary.pending && !summary.errors;
     btn.textContent = aiReviewRunning ? 'Đang kiểm tra bằng AI…' : (summary.errors && !summary.pending ? `↻ Thử lại ${summary.errors} lỗi` : (summary.total ? `✦ Kiểm tra lại bằng AI (${summary.pending + summary.errors} còn lại)` : '✦ Kiểm tra lại bằng AI'));
     btn.title = !keyReady ? 'Cần nhập Gemini API Key trong Cài đặt trước.' : 'Chỉ gửi ảnh crop của các câu/ô nghi ngờ.';
     btn.disabled = btn.disabled || !keyReady;
+  }
+  if (aiPdf) {
+    const aiSelectedCount = scoped.filter(record => getAiReviewCasesForRecord(record).length > 0).length;
+    aiPdf.disabled = aiReviewRunning || aiSelectedCount === 0;
+    aiPdf.title = aiSelectedCount ? `Xuất PDF gồm ${aiSelectedCount} phiếu có ít nhất một trường hợp được chọn hậu kiểm AI trong phạm vi hiện tại.` : 'Phạm vi hiện tại chưa có phiếu nào được chọn hậu kiểm AI.';
   }
   if (official) {
     const ready = scoped.length > 0 && summary.complete && getOfficialExportReadiness(scoped);
@@ -3802,7 +3850,7 @@ async function requestGeminiDecision(apiKey, item, cropBlob) {
       { type: 'text', text: aiCasePrompt(item) },
       { type: 'image', data: base64, mime_type: 'image/jpeg' }
     ],
-    generation_config: { thinking_level: 'low' },
+    generation_config: { thinking_level: 'minimal' },
     // Public Gemini API v1beta Interactions expects one TextResponseFormat object,
     // not the array used by the Vertex/Cloud documentation variant.
     response_format: { type: 'text', mime_type: 'application/json', schema }
@@ -3816,6 +3864,121 @@ async function requestGeminiDecision(apiKey, item, cropBlob) {
   catch (_) { throw new GeminiApiError('Không đọc được JSON từ Gemini.', { category: 'INVALID_RESPONSE', retryable: false }); }
   try { return normalizeAiDecision(parsed, item); }
   catch (error) { throw new GeminiApiError(error.message || 'Gemini trả cấu trúc kết quả không hợp lệ.', { category: 'INVALID_RESPONSE', retryable: false }); }
+}
+
+
+function buildGeminiReviewBatches(workItems, batchSize = GEMINI_BATCH_SIZE) {
+  const batches = [];
+  for (const part of GEMINI_REVIEW_GROUP_ORDER) {
+    const groupItems = workItems.filter(task => task.item.part === part);
+    for (let offset = 0; offset < groupItems.length; offset += batchSize) {
+      batches.push({
+        part,
+        label: GEMINI_REVIEW_GROUP_LABELS[part] || part,
+        items: groupItems.slice(offset, offset + batchSize)
+      });
+    }
+  }
+  return batches;
+}
+
+async function requestGeminiBatchDecisions(apiKey, batchItems) {
+  if (!Array.isArray(batchItems) || !batchItems.length || batchItems.length > GEMINI_BATCH_SIZE) {
+    throw new Error(`Lô Gemini phải có từ 1 đến ${GEMINI_BATCH_SIZE} crop.`);
+  }
+  const input = [{
+    type: 'text',
+    text: `Bạn là bộ đọc phiếu trắc nghiệm OMR. Hãy đọc độc lập từng ảnh crop được đánh dấu CASE_ID. Mỗi đoạn văn bản CASE_ID mô tả chính xác ảnh ngay sau nó. Không suy luận đáp án đúng của đề; chỉ đọc dấu chì nhìn thấy. Bút chì là 2B. Phân biệt dấu tô chủ động với graphite nhạt/vụn/thưa còn sót sau khi tẩy. Ưu tiên dấu tô đậm và phân bố rõ hơn. Nếu hai dấu đều rõ là tô chủ động, trả DOUBLE. Nếu không đủ bằng chứng, trả UNCERTAIN. Nếu thật sự không có dấu, trả BLANK. Không đoán.\nTrả duy nhất JSON object dạng {"results":[{"caseId":"...","decision":"MARKED|BLANK|DOUBLE|UNCERTAIN","selected":"...","confidence":0.0,"reason":"..."}]}. Phải có đúng một kết quả cho mỗi CASE_ID đã gửi, không bỏ sót, không tạo ID mới. Confidence là mức tự đánh giá độ chắc chắn thị giác từ 0 đến 1, không phải xác suất đã hiệu chuẩn.`
+  }];
+  const caseLookup = new Map();
+  for (let index = 0; index < batchItems.length; index++) {
+    const { task, cropBlob } = batchItems[index];
+    const caseId = `CASE_${String(index + 1).padStart(2, '0')}`;
+    const item = task.item;
+    const specificPrompt = aiCasePrompt(item).split('\nChỉ trả JSON:')[0];
+    caseLookup.set(caseId, item);
+    input.push({ type: 'text', text: `CASE_ID: ${caseId}\n${specificPrompt}\nKhi tạo kết quả, bắt buộc dùng đúng caseId ${caseId}.` });
+    input.push({ type: 'image', data: await imageBlobToBase64(cropBlob), mime_type: 'image/jpeg' });
+  }
+  const schema = {
+    type: 'object',
+    properties: {
+      results: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            caseId: { type: 'string' },
+            decision: { type: 'string', enum: ['MARKED', 'BLANK', 'DOUBLE', 'UNCERTAIN'] },
+            selected: { type: 'string' },
+            confidence: { type: 'number' },
+            reason: { type: 'string' }
+          },
+          required: ['caseId', 'decision', 'selected', 'confidence', 'reason']
+        }
+      }
+    },
+    required: ['results']
+  };
+  const payload = await callGeminiInteractions(apiKey, {
+    model: GEMINI_MODEL,
+    store: false,
+    input,
+    generation_config: { thinking_level: 'minimal' },
+    response_format: { type: 'text', mime_type: 'application/json', schema }
+  });
+  const outputText = getGeminiOutputText(payload);
+  if (!outputText) throw new GeminiApiError('Gemini không trả về danh sách JSON cho lô crop.', { category: 'INVALID_RESPONSE', retryable: false });
+  let parsed;
+  try { parsed = JSON.parse(outputText); }
+  catch (_) { throw new GeminiApiError('Không đọc được JSON danh sách kết quả Gemini.', { category: 'INVALID_RESPONSE', retryable: false }); }
+  if (!Array.isArray(parsed?.results)) throw new GeminiApiError('Gemini không trả về mảng results hợp lệ.', { category: 'INVALID_RESPONSE', retryable: false });
+  const seen = new Set();
+  const normalized = new Map();
+  const duplicates = new Set();
+  for (const raw of parsed.results) {
+    const caseId = String(raw?.caseId || '').trim();
+    if (!caseLookup.has(caseId)) continue;
+    if (seen.has(caseId)) { duplicates.add(caseId); continue; }
+    seen.add(caseId);
+    try { normalized.set(caseId, normalizeAiDecision(raw, caseLookup.get(caseId))); }
+    catch (error) { normalized.set(caseId, { error: new GeminiApiError(error.message || 'Kết quả crop không hợp lệ.', { category: 'INVALID_RESPONSE', retryable: false }) }); }
+  }
+  const results = [];
+  for (const [caseId] of caseLookup) {
+    if (duplicates.has(caseId)) {
+      results.push({ caseId, error: new GeminiApiError(`Gemini trả trùng CASE_ID ${caseId}.`, { category: 'INVALID_RESPONSE', retryable: false }) });
+    } else if (!normalized.has(caseId)) {
+      results.push({ caseId, error: new GeminiApiError(`Gemini bỏ sót CASE_ID ${caseId} trong lô. Chỉ crop này cần thử lại.`, { category: 'INVALID_RESPONSE', retryable: false }) });
+    } else {
+      const result = normalized.get(caseId);
+      results.push(result?.error ? { caseId, error: result.error } : { caseId, decision: result });
+    }
+  }
+  return results;
+}
+
+async function requestGeminiBatchWithRetry(apiKey, batchItems, onRetry = null) {
+  let retryCount = 0;
+  while (true) {
+    try {
+      const results = await requestGeminiBatchDecisions(apiKey, batchItems);
+      return { results, retryCount };
+    } catch (rawError) {
+      const error = makeGeminiNetworkError(rawError);
+      error.attempts = retryCount + 1;
+      if (!error.retryable || retryCount >= GEMINI_MAX_AUTO_RETRIES) throw error;
+      const delay = geminiRetryDelayMs(error, retryCount);
+      if (!delay) {
+        error.message += ' Máy chủ yêu cầu chờ lâu hơn giới hạn tự thử lại; hãy thử lại thủ công sau.';
+        error.retryable = true;
+        throw error;
+      }
+      retryCount++;
+      if (typeof onRetry === 'function') onRetry({ retryCount, delay, error });
+      await sleep(delay);
+    }
+  }
 }
 
 function p3TokensToAnswer(tokens) {
@@ -3928,7 +4091,7 @@ async function runAiRecheck() {
     for (const item of getAiReviewCasesForRecord(record)) {
       const isIdentity = item.part === 'identitySbd' || item.part === 'identityCode';
       if (isIdentity && !isGeminiIdentityCropEnabled()) continue;
-      if (['PENDING','ERROR'].includes(item.reviewStatus)) {
+      if (['PENDING', 'ERROR'].includes(item.reviewStatus)) {
         item.retryState = null;
         item.lastErrorInfo = null;
         work.push({ record, item });
@@ -3937,70 +4100,96 @@ async function runAiRecheck() {
     if (!getAiReviewCasesForRecord(record).length) record.aiReview = record.aiReview || { status: 'not-needed', cases: [] };
   }
   if (!work.length) {
-    const identityPending = scoped.some(record => getAiReviewCasesForRecord(record).some(item => ['identitySbd','identityCode'].includes(item.part) && ['PENDING','ERROR'].includes(item.reviewStatus)));
+    const identityPending = scoped.some(record => getAiReviewCasesForRecord(record).some(item => ['identitySbd', 'identityCode'].includes(item.part) && ['PENDING', 'ERROR'].includes(item.reviewStatus)));
     toast(identityPending ? 'Còn trường hợp SBD/mã đề chưa gửi. Hãy bật tùy chọn cho phép gửi crop định danh trong Cài đặt, hoặc quét lại phiếu.' : 'Không còn trường hợp nghi ngờ cần AI kiểm tra trong phạm vi này.');
     updateAiReviewPanel();
     return;
   }
+
+  const batches = buildGeminiReviewBatches(work, GEMINI_BATCH_SIZE);
+  const totalBatches = batches.length;
   aiReviewRunning = true;
   updateAiReviewPanel();
   const button = $('aiReviewBtn');
   if (button) button.disabled = true;
   let completed = 0, changedRecords = new Set(), cropErrors = 0, apiErrors = 0;
-  const concurrency = 2;
-  let cursor = 0;
-  const processOne = async task => {
-    const { record, item } = task;
-    try {
-      const image = await getImage(record.id);
-      if (!image?.warped) throw new Error('Không còn ảnh đã căn chỉnh trong bộ nhớ để crop.');
-      const crop = await cropAiReviewBlob(image.warped, item.rect);
-      const result = await requestGeminiDecisionWithRetry(apiKey, item, crop, retry => {
-        item.retryState = { retryCount: retry.retryCount, nextDelayMs: retry.delay, lastError: serializeGeminiError(retry.error) };
-        const progressText = $('aiReviewProgress');
-        if (progressText) progressText.textContent = `Đang thử lại yêu cầu Gemini lần ${retry.retryCount}/${GEMINI_MAX_AUTO_RETRIES} sau ${(retry.delay / 1000).toFixed(1)} giây…`;
-      });
-      return { task, decision: result.decision, retryCount: result.retryCount };
-    } catch (error) {
-      return { task, error };
-    }
+  const imageCache = new Map();
+
+  const markFailure = (record, item, error, isCropError = false) => {
+    const info = isCropError
+      ? { category: 'CROP_ERROR', httpStatus: null, apiStatus: '', message: String(error?.message || error).slice(0, 500), retryable: false, requestId: '', retryAfterMs: 0, attempts: 1, occurredAt: new Date().toISOString() }
+      : serializeGeminiError(error);
+    item.reviewStatus = 'ERROR';
+    item.errorInfo = info;
+    item.reason = info.message;
+    item.lastAttemptAt = info.occurredAt;
+    if (isCropError) cropErrors++; else apiErrors++;
+    completed++;
   };
+
   try {
-    const workers = Array.from({ length: Math.min(concurrency, work.length) }, async () => {
-      while (cursor < work.length) {
-        const task = work[cursor++];
-        const result = await processOne(task);
-        const { record, item } = task;
-        if (result.error) {
-          const isCropError = /crop|ảnh đã căn chỉnh|tọa độ/i.test(String(result.error.message || result.error));
-          const info = isCropError
-            ? { category: 'CROP_ERROR', httpStatus: null, apiStatus: '', message: String(result.error.message || result.error).slice(0, 500), retryable: false, requestId: '', retryAfterMs: 0, attempts: 1, occurredAt: new Date().toISOString() }
-            : serializeGeminiError(result.error);
-          item.reviewStatus = 'ERROR'; item.errorInfo = info; item.reason = info.message;
-          if (isCropError) cropErrors++; else apiErrors++;
-          item.lastAttemptAt = info.occurredAt;
-        } else {
-          item.errorInfo = null;
-          item.lastErrorInfo = item.retryState?.lastError || null;
-          item.retryCount = (Number(item.retryCount) || 0) + (Number(result.retryCount) || 0);
-          item.retryState = null;
-          item.lastAttemptAt = new Date().toISOString();
-          const changed = applyAiDecisionToRecord(record, item, result.decision);
-          if (changed) changedRecords.add(record);
-        }
-        completed++;
-        if (completed % 3 === 0 || completed === work.length) {
-          for (const r of scoped) if (getAiReviewCasesForRecord(r).length) {
-            clearResolvedAiWarnings(r);
-            if (r.aiReview.status === 'completed' || r.aiReview.status === 'needs-review') scoreRecord(r, false);
-          }
-          saveState(); updateResultsUI();
-          const progressText = $('aiReviewSummary');
-          if (progressText) progressText.textContent = `Đang kiểm tra AI · ${completed}/${work.length} trường hợp · đã thay đổi ${[...changedRecords].length} bài.`;
+    for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
+      const batch = batches[batchIndex];
+      const cropTasks = [];
+      const progressText = $('aiReviewProgress');
+      if (progressText) progressText.textContent = `Nhóm ${batch.label} · lô ${batchIndex + 1}/${totalBatches} · chuẩn bị ${batch.items.length} crop…`;
+
+      // Crop locally first. A failed crop is isolated; other crops in the same batch still proceed.
+      for (const task of batch.items) {
+        try {
+          const recordId = task.record.id;
+          if (!imageCache.has(recordId)) imageCache.set(recordId, await getImage(recordId));
+          const image = imageCache.get(recordId);
+          if (!image?.warped) throw new Error('Không còn ảnh đã căn chỉnh trong bộ nhớ để crop.');
+          const cropBlob = await cropAiReviewBlob(image.warped, task.item.rect);
+          cropTasks.push({ task, cropBlob });
+        } catch (error) {
+          markFailure(task.record, task.item, error, true);
         }
       }
-    });
-    await Promise.all(workers);
+
+      if (cropTasks.length) {
+        try {
+          const result = await requestGeminiBatchWithRetry(apiKey, cropTasks, retry => {
+            for (const { task } of cropTasks) {
+              task.item.retryState = { retryCount: retry.retryCount, nextDelayMs: retry.delay, lastError: serializeGeminiError(retry.error) };
+            }
+            if (progressText) progressText.textContent = `Nhóm ${batch.label} · lô ${batchIndex + 1}/${totalBatches}: Gemini yêu cầu chờ ${(retry.delay / 1000).toFixed(1)} giây trước khi thử lại lô…`;
+          });
+          // Results are returned in request order after validation of each CASE_ID.
+          for (let index = 0; index < cropTasks.length; index++) {
+            const entry = cropTasks[index];
+            const row = result.results[index];
+            const { record, item } = entry.task;
+            if (!row || row.error) {
+              markFailure(record, item, row?.error || new GeminiApiError('Gemini không trả kết quả cho crop này.', { category: 'INVALID_RESPONSE', retryable: false }));
+              continue;
+            }
+            item.errorInfo = null;
+            item.lastErrorInfo = item.retryState?.lastError || null;
+            item.retryCount = (Number(item.retryCount) || 0) + (Number(result.retryCount) || 0);
+            item.retryState = null;
+            item.lastAttemptAt = new Date().toISOString();
+            const changed = applyAiDecisionToRecord(record, item, row.decision);
+            if (changed) changedRecords.add(record);
+            completed++;
+          }
+        } catch (error) {
+          for (const { task } of cropTasks) markFailure(task.record, task.item, error);
+        }
+      }
+
+      for (const record of scoped) {
+        if (!getAiReviewCasesForRecord(record).length) continue;
+        clearResolvedAiWarnings(record);
+        if (record.aiReview.status === 'completed' || record.aiReview.status === 'needs-review') scoreRecord(record, false);
+      }
+      saveState();
+      updateResultsUI();
+      if (progressText) progressText.textContent = `Đã xử lý ${completed}/${work.length} crop · nhóm ${batch.label} · lô ${batchIndex + 1}/${totalBatches} · đã thay đổi ${changedRecords.size} bài.`;
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+
     for (const record of scoped) {
       const cases = getAiReviewCasesForRecord(record);
       if (!cases.length) { record.aiReview = record.aiReview || { status: 'not-needed', cases: [] }; continue; }
@@ -4011,7 +4200,7 @@ async function runAiRecheck() {
     }
     saveState(); updateResultsUI();
     const summary = getAiReviewSummary(scoped);
-    toast(`AI hoàn tất: ${summary.accepted}/${summary.total} trường hợp đã xác nhận · thay đổi ${summary.changed} câu · còn ${summary.pending + summary.unresolved} trường hợp cần rà soát.${cropErrors || apiErrors ? ` Lỗi ảnh: ${cropErrors}, lỗi API: ${apiErrors}. Mở “Chi tiết lỗi Gemini” để xem mã lỗi và nguyên nhân.` : ''}`, 8500);
+    toast(`AI hoàn tất: ${summary.accepted}/${summary.total} crop đã xác nhận · thay đổi ${summary.changed} câu · còn rà soát ${summary.pending + summary.unresolved}.${cropErrors || apiErrors ? ` Lỗi ảnh: ${cropErrors}, lỗi API/lô: ${apiErrors}. Mở “Chi tiết lỗi Gemini” để xem nguyên nhân.` : ''}`, 9000);
   } catch (error) {
     console.error('AI review:', error);
     toast(`Không hoàn tất được kiểm tra AI: ${error.message}`, 6500);
@@ -4447,6 +4636,94 @@ function buildMarkedImagesPdf(images) {
   return new Blob(chunks, { type: 'application/pdf' });
 }
 
+function getAiSelectedRecords(sourceRecords = getScopedRecords()) {
+  return sourceRecords.filter(record => getAiReviewCasesForRecord(record).length > 0);
+}
+
+async function addAiReviewPdfHeader(sourceBlob, record) {
+  const bitmap = await createImageBitmap(sourceBlob);
+  try {
+    const headerHeight = 136;
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height + headerHeight;
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) throw new Error('Không tạo được trang PDF hậu kiểm AI.');
+    ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const titleSize = Math.max(18, Math.round(bitmap.width * 0.018));
+    const bodySize = Math.max(13, Math.round(bitmap.width * 0.012));
+    ctx.fillStyle = '#142c4e';
+    ctx.font = `700 ${titleSize}px Arial, sans-serif`;
+    ctx.fillText('CHAM TN - PHIEU DA CHON HAU KIEM AI', 24, 34, canvas.width - 48);
+    const cases = getAiReviewCasesForRecord(record);
+    const accepted = cases.filter(item => ['ACCEPTED', 'MANUAL'].includes(item.reviewStatus)).length;
+    const changedItems = cases.filter(item => item.changed && ['ACCEPTED', 'MANUAL'].includes(item.reviewStatus));
+    const unresolved = cases.length - accepted;
+    const status = !cases.length ? 'Khong co crop AI'
+      : unresolved ? `Con ra soat ${unresolved}/${cases.length}` : `Da xu ly ${accepted}/${cases.length}`;
+    const line = `SBD: ${record.sbd || 'Chua ro'}    Ma de: ${record.examCode || 'Chua ro'}    Diem: ${record.score == null ? 'Chua tinh' : Number(record.score).toFixed(2)}    AI: ${status}`;
+    ctx.fillStyle = '#334155';
+    ctx.font = `500 ${bodySize}px Arial, sans-serif`;
+    ctx.fillText(line, 24, 67, canvas.width - 48);
+    const changeText = changedItems.length
+      ? `AI thay doi: ${changedItems.map(item => {
+          const part = item.part === 'p1' ? `P.I C${item.questionNumber}`
+            : item.part === 'p2' ? `P.II C${item.questionNumber}${item.subLabel || ''}`
+              : item.part === 'p3' ? `P.III C${item.questionNumber} cot ${item.columnNumber}`
+                : item.part === 'identitySbd' ? `SBD cot ${item.columnNumber}` : `Ma de cot ${item.columnNumber}`;
+          return `${part} ${item.originalValue ?? '?'}>${item.resolvedValue ?? item.aiValue ?? '?'}`;
+        }).slice(0, 5).join('; ') + (changedItems.length > 5 ? `; +${changedItems.length - 5} thay doi khac` : '')}`
+      : 'AI khong thay doi dap an trong cac truong hop da duoc xac nhan.';
+    ctx.fillStyle = changedItems.length ? '#166534' : '#64748b';
+    ctx.font = `600 ${Math.max(12, Math.round(bitmap.width * 0.0105))}px Arial, sans-serif`;
+    ctx.fillText(changeText, 24, 99, canvas.width - 48);
+    ctx.strokeStyle = '#dbe3ee'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(24, 119); ctx.lineTo(canvas.width - 24, 119); ctx.stroke();
+    ctx.drawImage(bitmap, 0, headerHeight);
+    const blob = await new Promise((resolve, reject) => canvas.toBlob(value => value ? resolve(value) : reject(new Error('Không mã hóa được trang PDF AI.')), 'image/jpeg', 0.93));
+    if (!blob) throw new Error('Không tạo được ảnh trang PDF AI.');
+    return blob;
+  } finally { bitmap.close?.(); }
+}
+async function exportAiReviewPapersPdf() {
+  const button = $('exportAiReviewPdfBtn');
+  const exportRecords = getAiSelectedRecords();
+  if (!exportRecords.length) { toast('Phạm vi hiện tại chưa có phiếu nào được chọn hậu kiểm AI.'); return; }
+  if (button?.disabled) return;
+  const originalLabel = button?.textContent || '↓ Xuất PDF phiếu đã chọn AI';
+  if (button) { button.disabled = true; button.textContent = 'Đang chuẩn bị PDF AI…'; }
+  try {
+    const pages = [];
+    let missing = 0;
+    for (let index = 0; index < exportRecords.length; index++) {
+      const record = exportRecords[index];
+      const image = await getImage(record.id);
+      // Use the clean rectified image, not the original OpenCV overlay: AI may
+      // have changed an answer after the overlay was first drawn. The page
+      // header records AI status and changed answers, and the current score is
+      // freshly overlaid below.
+      const source = image?.warped || image?.original || image?.overlay;
+      if (!source) { missing++; continue; }
+      const scoredBlob = await addScoreSummaryOverlay(source, record);
+      const pageBlob = await addAiReviewPdfHeader(scoredBlob || source, record);
+      pages.push(await imageBlobToPdfJpeg(pageBlob, 0.93));
+      if (button) button.textContent = `Đang tạo PDF ${index + 1}/${exportRecords.length}…`;
+      if ((index + 1) % 4 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    if (!pages.length) { toast('Không tìm thấy ảnh lưu của các phiếu đã chọn AI.'); return; }
+    const pdfBlob = buildMarkedImagesPdf(pages);
+    const date = new Date().toISOString().slice(0, 10);
+    downloadBlob(pdfBlob, `Phieu_da_chon_AI_${currentScopeLabel()}_${date}.pdf`);
+    toast(`Đã xuất PDF ${pages.length}/${exportRecords.length} phiếu được chọn hậu kiểm AI${missing ? ` · thiếu ảnh ${missing} phiếu` : ''}.`);
+  } catch (error) {
+    console.error(error);
+    toast(`Không xuất được PDF phiếu AI: ${error?.message || 'Lỗi không xác định'}`, 8000);
+  } finally {
+    if (button) { button.disabled = false; button.textContent = originalLabel; }
+    updateAiReviewPanel();
+  }
+}
+
 async function exportMarkedImagesPdf() {
   const button = $('exportPdfBtn');
   const exportRecords = getScopedRecords();
@@ -4644,6 +4921,7 @@ function wireEvents() {
   $('rescanSavedBtn').addEventListener('click', rescanSavedImages);
   $('exportExcelBtn').addEventListener('click', exportExcel);
   $('exportOfficialExcelBtn').addEventListener('click', exportOfficialExcel);
+  $('exportAiReviewPdfBtn').addEventListener('click', exportAiReviewPapersPdf);
   $('aiReviewBtn').addEventListener('click', runAiRecheck);
   $('saveGeminiKeyBtn').addEventListener('click', saveGeminiApiKey);
   $('testGeminiKeyBtn').addEventListener('click', testGeminiApiKey);
